@@ -4,19 +4,20 @@ Contributions are welcome through GitHub issues and pull requests.
 
 ## Development setup
 
-Use Linux or macOS with Go 1.26.0 or newer, system OpenSSH, and Git. The Go module uses only the standard library; no dependency installation or language runtime is required for the built binary.
+Use Linux or macOS with stable Rust, Cargo, system OpenSSH, and Git. Commit `Cargo.lock` with dependency changes. Remote shell helpers are embedded at build time; the installed binary needs no Rust runtime or source tree.
 
 ```bash
-go build -o dist/vpsctl .
-./dist/vpsctl --version
+cargo build --locked --release
+./target/release/vpsctl schema
 ```
 
 ## Validation
 
 ```bash
-go test -race ./...
-go vet ./...
-go build -o dist/vpsctl .
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo build --locked --release
 ```
 
 Default tests must not depend on a real VPS. Test process boundaries with local fixtures; Linux-specific shell tests are skipped on macOS. Keep JSON result, unknown-outcome handling, quoting, host verification, and safe file replacement covered when changing behavior.
@@ -24,8 +25,8 @@ Default tests must not depend on a real VPS. Test process boundaries with local 
 For the opt-in real OpenSSH integration test, use an **isolated Linux environment with root privileges**, OpenSSH server/client, rsync 3+, GNU coreutils, and util-linux installed:
 
 ```bash
-sudo mkdir -p /run/sshd
-sudo env "PATH=$PATH:/usr/sbin" VPSCTL_INTEGRATION=1 go test -run '^TestSSHIntegration$' -v .
+mkdir -p /run/sshd
+VPSCTL_INTEGRATION=1 cargo test --locked --test integration -- --ignored --nocapture
 ```
 
 The test creates temporary client/host keys, a verified `known_hosts`, an sshd configuration, and a forced temporary remote HOME. It runs a local test sshd, not a real VPS. Do not run it against production or change your real SSH configuration for it. Without opt-in or Linux root privileges it is skipped.

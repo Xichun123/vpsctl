@@ -10,7 +10,7 @@ body:
     id: version
     attributes:
       label: vpsctl version
-      placeholder: vpsctl 0.3.0
+      placeholder: Output of vpsctl --version
     validations:
       required: true
   - type: dropdown

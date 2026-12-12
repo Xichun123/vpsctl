@@ -1,8 +1,7 @@
-# Go build and test output
+# Rust build and test output
 /dist/
 /vpsctl
-*.test
-coverage.out
+/target/
 
 # Local environment and editor files
 .env

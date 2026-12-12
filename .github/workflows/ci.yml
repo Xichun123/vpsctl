@@ -11,8 +11,8 @@ permissions:
   contents: read
 
 jobs:
-  go:
-    name: Go / ${{ matrix.os }}
+  rust:
+    name: Rust / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -21,14 +21,14 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-          cache: false
-      - name: Run tests with race detection
-        run: go test -race ./...
-      - name: Vet sources
-        run: go vet ./...
+      - name: Set up Rust
+        run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
+      - name: Check formatting and lint
+        run: |
+          cargo +stable fmt --check
+          cargo +stable clippy --locked --all-targets -- -D warnings
+      - name: Test command behavior
+        run: cargo +stable test --locked
       - name: Check installer syntax
         run: bash -n scripts/install.sh
       - name: Install Linux integration dependencies
@@ -40,13 +40,16 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo mkdir -p /run/sshd
-          sudo env "PATH=$PATH:/usr/sbin" VPSCTL_INTEGRATION=1 go test -run '^TestSSHIntegration$' -v .
+          test_bin=$(cargo +stable test --locked --test integration --no-run --message-format=json |
+            jq -r 'select(.target.name == "integration" and .executable != null) | .executable')
+          test -x "$test_bin"
+          sudo env VPSCTL_INTEGRATION=1 "$test_bin" --ignored --exact ssh_integration --nocapture
       - name: Build binary
-        run: go build -o dist/vpsctl .
+        run: cargo +stable build --release --locked
       - uses: actions/upload-artifact@v6
         with:
           name: vpsctl-${{ runner.os }}-${{ runner.arch }}
-          path: dist/vpsctl
+          path: target/release/vpsctl
           if-no-files-found: error
 
   agent-skill:
