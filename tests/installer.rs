@@ -1,6 +1,5 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
-use sha2::{Digest, Sha256};
 use std::env::consts::{ARCH, OS};
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink as make_symlink};
@@ -8,6 +7,7 @@ use std::path::Path;
 use std::process::Command;
 
 const PAYLOAD: &str = "#!/bin/sh\nprintf 'release binary\\n'\n";
+const PAYLOAD_SHA256: &str = "35319e69c57024e93d310c52c3e7d2c109bb30a1e44b5082bbe5729c9e7ca623";
 const RELEASES: &str = "https://github.com/Xichun123/vpsctl/releases";
 const CURL: &str = r#"#!/bin/sh
 set -eu
@@ -81,7 +81,7 @@ fn check_install(scenario: &str) {
         other => panic!("unsupported installer architecture: {other}"),
     };
     let asset = format!("vpsctl_{os}_{arch}");
-    let checksum = format!("{:x}  {asset}\n", Sha256::digest(PAYLOAD));
+    let checksum = format!("{PAYLOAD_SHA256}  {asset}\n");
     let sums = match scenario {
         "corrupt" => format!("{}  {asset}\n", "0".repeat(64)),
         "missing" => String::new(),
