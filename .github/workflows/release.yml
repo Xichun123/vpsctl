@@ -37,7 +37,7 @@ jobs:
           rustup toolchain install stable --profile minimal --target "$TARGET"
           VPSCTL_RELEASE="${TAG#v}" cargo +stable build --locked --release --target "$TARGET"
           install -m 0755 "target/$TARGET/release/vpsctl" "vpsctl_$ASSET"
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.asset }}
           path: vpsctl_${{ matrix.asset }}

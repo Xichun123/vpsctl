@@ -46,7 +46,7 @@ jobs:
           sudo env VPSCTL_INTEGRATION=1 "$test_bin" --ignored --exact ssh_integration --nocapture
       - name: Build binary
         run: cargo +stable build --release --locked
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v7
         with:
           name: vpsctl-${{ runner.os }}-${{ runner.arch }}
           path: target/release/vpsctl

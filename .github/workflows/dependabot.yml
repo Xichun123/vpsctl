@@ -1,0 +1,74 @@
+name: Merge Cargo patches
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions:
+  contents: write
+  pull-requests: read
+
+jobs:
+  merge:
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.actor.login == 'dependabot[bot]' &&
+      startsWith(github.event.workflow_run.head_branch, 'dependabot/cargo/')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify the tested lockfile and merge patch upgrades only
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: python
+        run: |
+          import json, os, re, subprocess, sys, tomllib
+
+          def review(reason):
+              print(f'Manual review: {reason}')
+              sys.exit(0)
+
+          def api(path, *args):
+              return subprocess.check_output(['gh', 'api', f'repos/{repo}/{path}', *args])
+
+          def versions(sha):
+              raw = api(f'contents/Cargo.lock?ref={sha}', '-H', 'Accept: application/vnd.github.raw+json')
+              packages = tomllib.loads(raw.decode())['package']
+              result = {}
+              for package in packages:
+                  key = (package['name'], package.get('source'))
+                  version = package['version']
+                  if key in result or not re.fullmatch(r'\d+\.\d+\.\d+', version):
+                      review('ambiguous or prerelease versions')
+                  result[key] = tuple(map(int, version.split('.')))
+              return result
+
+          repo = os.environ['GITHUB_REPOSITORY']
+          with open(os.environ['GITHUB_EVENT_PATH']) as event:
+              run = json.load(event)['workflow_run']
+          if len(run['pull_requests']) != 1 or run['path'] != '.github/workflows/ci.yml':
+              review('expected a single pull request tested by CI')
+          number = run['pull_requests'][0]['number']
+          head = run['head_sha']
+          base = json.loads(api('git/ref/heads/main'))['object']['sha']
+          pr = json.loads(api(f'pulls/{number}'))
+          if (pr['state'] != 'open' or pr['draft'] or pr['user']['login'] != 'dependabot[bot]'
+                  or pr['base']['ref'] != 'main' or pr['head']['repo']['full_name'] != repo
+                  or pr['head']['sha'] != head or pr['commits'] != 1):
+              review('pull request changed or is not eligible')
+          commit = json.loads(api(f'commits/{head}'))
+          if (commit['author']['login'] != 'dependabot[bot]' or not commit['commit']['verification']['verified']
+                  or [parent['sha'] for parent in commit['parents']] != [base]
+                  or [file['filename'] for file in commit['files']] != ['Cargo.lock']):
+              review('expected a signed lockfile update on current main')
+
+          before, after = versions(base), versions(head)
+          if before.keys() != after.keys() or before == after:
+              review('packages added, removed or unchanged')
+          for key, old in before.items():
+              new = after[key]
+              if new[:2] != old[:2] or new < old:
+                  review('only patch upgrades can be merged automatically')
+          print(api(f'pulls/{number}/merge', '-X', 'PUT', '-f', f'sha={head}', '-f', 'merge_method=squash').decode())

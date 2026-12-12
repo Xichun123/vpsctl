@@ -5,9 +5,19 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    groups:
+      cargo-patches:
+        patterns: ["*"]
+        update-types: ["patch"]
+      cargo-minors:
+        patterns: ["*"]
+        update-types: ["minor"]
 
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    groups:
+      github-actions:
+        patterns: ["*"]
