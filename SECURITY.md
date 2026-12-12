@@ -6,7 +6,7 @@ Security fixes are applied to the latest released minor version.
 
 | Version | Supported |
 | --- | --- |
-| 0.4.x | Yes |
+| 0.5.x | Yes |
 | Earlier versions | No |
 
 ## Reporting a vulnerability

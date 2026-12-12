@@ -7,6 +7,22 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-12
+
+### Changed
+
+- Migrated the CLI, test suite and release builds to Rust. Kept system OpenSSH, JSON results, remote job records, explicit transfer overwrites and the existing install asset names.
+- Require a field for `host update`, reject duplicate options, and require complete nonempty UTF-8 scripts before execution.
+
+### Added
+
+- `schema` and command-specific JSON help share argument definitions with execution. Global `--dry-run` validates arguments without opening files, consuming script input or contacting a host.
+- `next.action` and optional `next.argv` guide agents through validation errors, job reconciliation, log pagination and partial batch failure without replaying writes.
+- Updated the Agent Skill to check capabilities, preview changes, and verify follow-up requests. Upgrade the executable before using the new Skill.
+- Release binaries, installer and checksums now have GitHub build provenance verified before publication.
+
+## [0.4.0] - 2026-09-09
+
 ### Added
 
 - Durable remote jobs with `exec --detach`, explicit job IDs, status reconciliation, and byte-cursor output with lossless base64 data.
@@ -48,5 +64,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - Local project profiles, remote state snapshots, compact Agent context, and explicit refresh operations.
 - Recorded project mutations through `vpsctl apply` and supplemental change journal entries.
 
-[Unreleased]: https://github.com/Xichun123/vpsctl/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/Xichun123/vpsctl/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/Xichun123/vpsctl/compare/v0.4.0...v0.5.0
+[0.4.0]: https://github.com/Xichun123/vpsctl/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Xichun123/vpsctl/releases/tag/v0.3.0
