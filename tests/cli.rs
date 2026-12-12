@@ -344,6 +344,20 @@ fn batch_is_ordered_and_reports_partial_results() {
 }
 
 #[test]
+fn download_checksums_a_partial_final_block() {
+    let fixture = Fixture::new();
+    let source = fixture.0.path().join("source");
+    fs::write(&source, vec![b'a'; 1_000_000]).unwrap();
+    let result = fixture.run(&["download", "local", source.to_str().unwrap(), "destination"]);
+    assert_eq!(result["exit_code"], 0, "{result}");
+    assert_eq!(result["data"]["bytes"], 1_000_000);
+    assert_eq!(
+        result["data"]["sha256"],
+        "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+    );
+}
+
+#[test]
 fn download_verifies_bytes_and_protects_existing_destination() {
     let fixture = Fixture::new();
     let home = fixture.0.path();

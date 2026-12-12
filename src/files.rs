@@ -1,8 +1,9 @@
 use crate::{App, Args, Reply, Status, quote};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use std::fmt::Write;
 use std::fs::{self, File};
-use std::io::{self, Seek};
+use std::io::{self, Read, Seek};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::Ordering;
@@ -32,9 +33,24 @@ pub fn run(app: &App, direction: &str, args: &Args) -> Reply {
 fn digest(file: &mut File) -> io::Result<(String, u64)> {
     file.rewind()?;
     let mut sha = Sha256::new();
-    let size = io::copy(file, &mut sha)?;
+    let mut size = 0;
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let count = match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        sha.update(&buffer[..count]);
+        size += count as u64;
+    }
     file.rewind()?;
-    Ok((format!("{:x}", sha.finalize()), size))
+    let mut checksum = String::with_capacity(64);
+    for byte in sha.finalize() {
+        write!(checksum, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    Ok((checksum, size))
 }
 
 fn receive(path: &str, sha: &str, size: u64, overwrite: bool) -> String {
