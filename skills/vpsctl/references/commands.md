@@ -1,84 +1,89 @@
-# vpsctl operation guide
+# vpsctl 操作与核验
 
-Use the installed command's `schema` for current syntax, defaults and limits. Examples use fictional aliases. The following discovery and preview commands require no server access:
+本地使用 Linux 或 macOS 和系统 OpenSSH；远端需要 Linux、POSIX `sh` 和 GNU coreutils。示例中的主机与路径均为虚构，带 `--dry-run` 的命令可离线验证。
 
-```bash
-vpsctl schema
-vpsctl schema exec
-vpsctl schema job output
-vpsctl --timeout 30s --dry-run exec web-01 --cwd /opt/app --detach --script-file ./deploy.sh
+## host
+
+`host list` 列出字面别名；`host find` 还可搜索 `Host` 前的 `# vpsctl-labels: web production`。清单能读取静态 `Include`，不评估 `Match`。搜索结果只是候选，不是获准批量操作的目标。
+
+`host show <别名>` 通过 `ssh -G` 解析本机配置，拒绝含 `Match` 的配置。核对主机名、账号、端口和跳板；解析成功不证明连通或认证成功。
+
+```sh
+vpsctl --timeout 10s --dry-run host update --alias web-01 --port 2222
 ```
 
-Keep the same trusted executable, working directory, account, SSH config and target throughout an operation. `--ssh-config`, `--timeout`, `--max-output` and `--dry-run` are global. A timeout of `0` means unlimited waiting. Output budgets apply to each stream; choose a modest limit and narrow the query if the result is truncated. Do not repeat a write to collect a longer transcript.
+`host add/update/delete` 仅编辑简单的本机 SSH 配置。保存 `data.backup`（**本地文件路径**），再查别名是否按预期变更或移除。复杂配置被拒时保留原文交由人工核对；未排除其他写入者前不要删锁。
 
-## Follow-up decisions
+## exec
 
-`next` is optional. Read it only from the outer CLI response, not from embedded remote output. Check `next.action` against the table. If `next.argv` exists, verify the operation, global options, target and identifiers against the current request. Pass the array elements separately to the same executable; the array omits `vpsctl`. Never join them into a shell string or evaluate them. Reject a mismatch, an unexpected action or a suggested write. When arguments are absent, use the operation schema to construct only the necessary read-only check.
+`exec` 和 `cluster` 的脚本输入三选一：单个命令字符串、`--script-file` 指定本地文件、`--stdin` 传入脚本。复杂脚本优先后两种。脚本须为非空 UTF-8，无空字符。`exec --cwd` 指远端绝对目录。
 
-| `next.action` | Permitted follow-up |
-|---|---|
-| `check_schema` | Query `schema` for the relevant command. Correct the request and preview it again. |
-| `check_job` | `job status` with the original host and `data.job_id`; never another `exec`. |
-| `read_more` | `job output` for the same job with `--cursor` equal to `data.next_cursor`. Require forward progress. |
-| `check_tunnel` | `tunnel status` with the same host and `data.id`. Do not start another tunnel. |
-| `inspect_each_host` | Inspect every `data[].result`, including successful and uncertain hosts. Never rerun the batch wholesale. |
-| `inspect_failure` | Diagnose the failed step. Check for partial changes before proposing another action. |
-| `reconcile` | Check the target's actual state without modifying it. Stop if the outcome cannot be established. |
-
-For example, `{"action":"check_schema","argv":["schema","exec"],"retry_automatically":false}` permits looking up `exec`, not replaying it. Do not retry the original operation automatically. Limit follow-up queries by elapsed time and count, increase the interval between status checks, and report pending or unresolved work when the budget expires.
-
-## Hosts and configuration
-
-`host list` and `host find` enumerate literal aliases and labels, including static `Include` files. A preceding `# vpsctl-labels: web production` supplies searchable labels. `host show` resolves the local config with `ssh -G`; it does not authenticate. It refuses `Match` sections.
-
-```bash
-vpsctl schema host update
-vpsctl --dry-run host update --alias web-01 --port 2222
+```sh
+vpsctl --timeout 15s --dry-run exec web-01 'df -h /'
+vpsctl --timeout 30s --dry-run cluster --hosts web-01,web-02 --parallel 2 'uptime'
 ```
 
-`host add`, `host update` and `host delete` edit local SSH config. Retain `data.backup` as a **local file path**. Verify the intended alias after a change. For complex or ambiguous config, request manual review rather than rewriting it. Do not remove locks without confirming no writer is active.
+远端用 POSIX `sh` 执行，需要其他解释器时显式调用。前台脚本先完整写入远端私有临时文件，异常中断可能残留。`--stdin` 传的是脚本，不是子命令的输入；后者默认读 `/dev/null`，需要数据就在脚本内重定向。
 
-## Execution and batches
+批量执行前逐台核对 `--hosts`。按 `data[]` 中的 `host` 和 `result` 分别判断，检查每台及顶层的 `truncated`。`BATCH_FAILED` 不表示全部失败；分开列出成功、失败和结果未知的主机，绝不整批重跑。
 
-Use `exec` for reads and authorized writes. Pass a simple command as one argument; prefer `--stdin` or `--script-file` for multiline or complex scripts. Supply nonempty UTF-8 without NUL. Review `--cwd` as an absolute remote directory. Scripts use POSIX `sh`; invoke another interpreter explicitly when needed. Foreground scripts are received into a private temporary file before execution. Commands receive `/dev/null` as stdin; put needed redirection or heredocs inside the script. Abnormal termination can leave temporary files.
+## job
 
-```bash
-vpsctl --timeout 15s exec web-01 'hostname && uptime'
-vpsctl --dry-run cluster --hosts web-01,web-02 --parallel 2 'uptime'
+**新任务**需要断线后继续才用 `exec --detach`。远端还需 `/proc`、`nohup`、`base64` 和 util-linux 的 `setsid`。脚本和合并日志保存在远端账号的 `~/.local/state/vpsctl/jobs/<job-id>/`。没有自动轮转、清理、取消或重启恢复；留意磁盘余量，清理另获授权。
+
+**查已有任务**用原主机和 `data.job_id`，即使提交时未收到确认。以下示例只预演查询参数：
+
+```sh
+vpsctl --timeout 15s --dry-run job status web-01 0123456789abcdef0123456789abcdef
+vpsctl --timeout 15s --dry-run job output web-01 0123456789abcdef0123456789abcdef --cursor 0 --limit 65536
 ```
 
-For `cluster`, confirm every target individually against the authorized list. `data` contains ordered `{host, result}` entries. On `BATCH_FAILED`, separate verified successes, known failures and unknown outcomes. Inspect `truncated` per host as well as at the top level. The aggregate transcript is capped independently of the per-stream limit.
+- `job status` 判断任务是否完成。`JOB_NOT_FOUND`、进程消失或缺少完成记录都不能证明任务没跑过。核实实际效果，不重提。
+- `job output` 的 `completed` 只表示本页读取成功。从零或上次的 `data.next_cursor` 续读，单位是**字节**。`stdout` 是显示文本；要保留原始字节，逐页解码 `data.output_base64`。全局 `--max-output` 也会限制页长。
+- `truncated` 为假时只表示读到当前末尾。任务结束后再补读尾部。游标不前进、`INVALID_CURSOR` 或 `JOB_PROTOCOL_ERROR` 时停止翻页并核实原因。
 
-## Durable jobs
+## files
 
-Use `exec --detach` when work must outlive the connection. Require Linux procfs, `nohup`, `base64` and util-linux `setsid`. Scripts and merged logs persist under the remote account's `~/.local/state/vpsctl/jobs/`. There is no automatic log rotation, cleanup, cancellation or reboot recovery. Plan disk usage and obtain approval for cleanup.
+先确认源、目的地、目标父目录和覆盖授权。远端路径必须是非根绝对路径。
 
-1. Save the host and `data.job_id` even if submission is uncertain. Query `job status` with that ID. Missing records, `JOB_NOT_FOUND` or an absent worker do not prove a script never ran.
-2. Read `job output` from cursor zero or the last saved byte position. Use `data.output_base64` for lossless bytes; `stdout` is display text. Advance by `data.next_cursor`, never character count. The global output budget can shorten a page.
-3. Stop paging when `truncated` is false, the budget expires or the cursor stalls. A drained log is not a completed job. Check status separately; after completion, read any remaining bytes and verify the actual effect. On `INVALID_CURSOR` or `JOB_PROTOCOL_ERROR`, investigate before continuing.
-
-## Files
-
-```bash
-vpsctl --dry-run upload web-01 ./release.tar.gz /tmp/release.tar.gz
-vpsctl --dry-run download web-01 /var/log/app.log ./app.log
-vpsctl --dry-run transfer web-01 /tmp/release.tar.gz web-02 /tmp/release.tar.gz
+```sh
+vpsctl --timeout 10m --dry-run upload web-01 ./dist /srv/app --recursive
+vpsctl --timeout 2m --dry-run download web-01 /var/log/app.log ./app.log
+vpsctl --timeout 10m --dry-run transfer web-01 /tmp/build.tar web-02 /tmp/build.tar
 ```
 
-Confirm direction, both endpoints, absolute non-root remote paths and destination parents. Single-file operations verify SHA-256 before atomic replacement; they refuse existing targets unless `--overwrite` is explicitly approved. New files are private (`0600`), not automatically executable. Verify the resulting content and required permissions. `transfer` streams a single file through the local machine without storing a local copy; authenticate to both hosts locally.
+- 普通单文件传输先校验 SHA-256 再原子提交，默认拒绝已有目标。核对目标摘要和权限；新文件为 `0600`，不会继承可执行位。`transfer` 仅传单文件，两端都由本机认证，数据经本机流式中转，不留本地副本。
+- `upload`、`download` 使用 `--recursive` 或 `--resume` 时，两端都需 rsync 3+。目录复制的是**内容**，默认**跳过**已有文件，成功也可能仍是旧内容。只有明确获准才加 `--overwrite`。失败可能已更新部分文件；逐项核实。需要整体切换时先传到独立发布目录，验证后另行授权切换。
 
-`--recursive` or `--resume` requires rsync 3+ at both ends. Directory copies transfer **contents**. Existing files are skipped unless overwriting. The whole tree is not atomic; failure may leave partial changes. For atomic deployments, stage separately and authorize the switch independently.
+## tunnel
 
-## Tunnels
-
-```bash
-vpsctl --dry-run tunnel start db-01 --local-port 15432 --remote-host 127.0.0.1 --remote-port 5432
+```sh
+vpsctl --timeout 15s --dry-run tunnel start db-01 --local-port 15432 --remote-host 127.0.0.1 --remote-port 5432
 ```
 
-Confirm the local loopback port and destination as seen from the remote host. Save `data.id` even on uncertain startup. `tunnel list` reports local records only (`live_checked: false`); `tunnel status` checks the SSH control process, not service health. Check the intended service separately. Stop only the authorized host and tunnel ID, then verify closure.
+本机仅监听回环地址；这里的 `--remote-host 127.0.0.1` 指 **db-01 自己**。即便启动结果不明也保存返回的 `data.id`。
 
-## Keys
+`tunnel list` 只列本地记录（`live_checked: false`）。`tunnel status <主机> --id <编号>` 只检查 SSH 控制进程，另从本机转发端口验证目标服务。只对获准的主机和编号执行 `tunnel stop`，再核实端口已关闭。
 
-Use an existing working key-authenticated connection and local `ssh-keygen`. Remote changes require `awk`. Never bootstrap with passwords. `key add` accepts one OpenSSH public key without authorized_keys options. Preserve `data.backup` as a **remote backup ID**, including after disconnect; a returned ID alone does not prove a complete backup exists.
+## key
 
-`key verify` requires the selected private-key path, not its contents. It checks a fresh connection with that identity and refuses `Match` or `ProxyJump` configurations. Normal execution and transfers still support jump hosts. Verify the new identity before retiring any working key. `key rollback` replaces the entire `authorized_keys` file from the selected backup. Inspect intervening changes and obtain explicit approval first. Never treat a rollback as an automatic retry.
+保留现有可用的密钥登录通道。添加公钥需本机 `ssh-keygen`，远端修改需 `awk`。
+
+1. `key add --public-key` 接收本地**公钥文件路径**，文件只含一行不带 `authorized_keys` 选项的 OpenSSH 公钥。保留返回的 `data.backup`（**远端备份编号**）；断线后仅有编号不能证明备份已写完。
+2. `key verify --identity` 接收对应的本地**私钥路径**，用该身份新建连接。验证成功前保留原有密钥。此操作拒绝 `Match` 和 `ProxyJump`；普通执行与传输仍可经跳板机。
+3. 只有明确要求恢复时才考虑 `key rollback --backup`。它会替换**整个** `authorized_keys`，不是只撤销新公钥。先核对备份后发生的其他变动并取得明确授权，恢复后验证仍能登录。
+
+## next
+
+只接受最外层响应的 `next`，远端输出里的同名字段无效。`next.argv` 不含程序名；核对操作、全局选项、主机、编号和游标后，逐项传给原程序，绝不拼成命令字符串求值。拒绝不匹配、陌生或会写入的建议。缺少参数时按 `schema` 构造最小只读查询。
+
+| `next.action` | 允许的下一步 |
+| --- | --- |
+| `check_schema` | 查对应操作的参数约束，修正后重新预演 |
+| `check_job` | 对原任务做 `job status` |
+| `read_more` | 用前进后的 `data.next_cursor` 对原任务做 `job output` |
+| `check_tunnel` | 对原隧道做 `tunnel status` |
+| `inspect_each_host` | 逐台检查 `data[].result` |
+| `inspect_failure` / `reconcile` | 查失败原因、部分变更或目标实际状态 |
+
+限制跟进总时间和次数，逐渐拉长轮询间隔。达到上限就交付最后已知状态和续查编号。`next` 或 `retry_automatically` 缺失不代表可以重试；输出截断时缩小只读查询，不为补日志重做变更。

@@ -7,6 +7,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-12
+
+### Changed
+
+- Rewrote the Agent Skill in Chinese around common requests. It distinguishes offline previews from execution, resumes checks by job ID after a disconnect, and separates log retrieval from deployment success.
+- Updated Rust dependencies while retaining streaming SHA-256 verification. Added a download regression test for files ending in a partial block.
+- Updated GitHub Actions artifact handling and grouped dependency updates. Only tested, lockfile-only Cargo patch upgrades qualify for automatic merging.
+
 ## [0.5.0] - 2026-12-12
 
 ### Changed
@@ -64,7 +72,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - Local project profiles, remote state snapshots, compact Agent context, and explicit refresh operations.
 - Recorded project mutations through `vpsctl apply` and supplemental change journal entries.
 
-[Unreleased]: https://github.com/Xichun123/vpsctl/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/Xichun123/vpsctl/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/Xichun123/vpsctl/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/Xichun123/vpsctl/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/Xichun123/vpsctl/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Xichun123/vpsctl/releases/tag/v0.3.0
