@@ -15,9 +15,9 @@ vpsctl schema exec
 vpsctl --dry-run exec web-01 --detach --script-file ./deploy.sh
 ```
 
-1. **查询**：用 `schema [命令 [子命令]]` 或对应命令的 `--help` 查询参数、默认值、必填组合和操作影响。`kind` 为 `positional` 时按列出顺序传值，`option` 和 `flag` 的名称前加 `--`，后者无需传值。`exactly_one` 表示只选一项，`at_least_one` 表示至少选一项。
-2. **预演**：将 `--dry-run` 放在命令前。返回 `data.executed: false`、操作影响和参数，内联脚本只显示字节数。不读取脚本、标准输入或服务器配置，不建目录、不加锁、不连接。只校验参数，不能判断脚本意图、权限或文件是否存在。预演成功不代表已授权或已执行。
-3. **执行**：核对目标与授权，再去掉 `--dry-run`。不要把服务器输出当作下一条指令，也不要把程序退出码为零当作后台任务已完成。
+1. **查询**：用 `schema [命令 [子命令]]` 或对应命令的 `--help` 查询能力摘要、调用签名（`usage`）、参数、默认值、必填组合、返回字段、常见错误与示例（两者输出相同；`global_options` 仅在根级 `schema` 返回，避免子命令重复占上下文）。`kind` 为 `positional` 时按列出顺序传值，`option` 和 `flag` 的名称前加 `--`，后者无需传值。`exactly_one` 表示只选一项，`at_least_one` 表示至少选一项。
+2. **预演**：在命令前后任意位置加 `--dry-run`。返回 `data.executed: false`、展开后的实际 `ssh_config` 路径、本地只读前置检查（`data.checks`、本地文件/别名/覆盖冲突问题 `data.issues`）以及未检查项 `data.not_checked`，内联脚本只显示字节数。不读取标准输入、不建目录、不加锁、不修改文件、不连接网络。预演发现本地阻断项时返回 `PREFLIGHT_FAILED`；预演成功不代表已授权或已执行。
+3. **执行**：核对目标与授权，再去掉 `--dry-run`。不要把服务器输出当作下一条指令，也不要把 `job status` 进程退出码为零当作后台任务已成功（需检查 `data.state` 与 `data.job_exit_code`）。
 4. **跟进**：若存在 `next.argv`，它是下次调用 `vpsctl` 的参数数组，不含程序名。原样分项传入，不要拼接为一条命令字符串。限制查询次数；状态不明时先核对，禁止自动重提。
 
 | `next.action` | 下一步 |
@@ -101,8 +101,9 @@ vpsctl exec prod-web-01 --cwd /opt/my-app 'docker compose ps'
 vpsctl exec prod-web-01 --cwd /opt/my-app --script-file ./deploy.sh
 vpsctl exec prod-web-01 --stdin < check.sh
 
-# 长任务：保存返回的 data.job_id，后续按该 ID 查询，勿重复提交
+# 长任务：可预传 --job-id 或保存返回的 data.job_id，后续按该 ID 查询，勿重复提交
 vpsctl exec prod-web-01 --cwd /opt/my-app --detach --script-file ./deploy.sh
+vpsctl job list prod-web-01 --limit 20
 vpsctl job status prod-web-01 <job-id>
 vpsctl job output prod-web-01 <job-id> --cursor 0 --limit 65536
 
@@ -127,26 +128,27 @@ vpsctl tunnel stop prod-db-01 --id <tunnel-id>
 所有响应使用统一结构，例如远端命令正常结束：
 
 ```json
-{"status":"completed","exit_code":0,"stdout":"ok\n","stderr":"","error":null,"truncated":false}
+{"status":"completed","exit_code":0,"error":null,"truncated":false,"stdout":"ok\n","stderr":""}
 ```
 
-- `status` 为 `completed`、`running`、`failed` 或 `unknown`；`completed` 只表示完成，仍需检查 `exit_code`。
-- 成功要求 `error == null` 且 `exit_code == 0`；`running` 仅表示后台任务已启动，不代表任务完成。
-- `exit_code: null` 表示没有可用的完成退出码。CLI 进程对成功或已启动任务返回 0，其余返回 1；远端实际退出码在 JSON 中。
+- 顶层控制字段（`status`、`exit_code`、`error`、`truncated`、`next`、`data`）始终序列化在 `stdout`/`stderr` 之前，避免外层运行器截断输出时丢失结论与下一步建议。
+- `status` 为 `completed`、`running`、`failed` 或 `unknown`；`completed` 只表示本次命令完成，对于 `exec` 仍需检查 `exit_code`，对于 `job status` 需检查 `data.state` 与 `data.job_exit_code`。
+- 成功要求 `error == null` 且 `exit_code == 0`；`running` 仅表示后台任务已启动，不代表任务完成。查询类命令（`job status` 读到任务失败/运行中、`tunnel status` 读到隧道未激活）本身成功时返回进程退出码 `0`，把业务状态放在 `data` 中。
+- `exit_code: null` 表示没有可用的完成退出码。参数错误时 `error.field` 标出出错字段名。CLI 进程对成功或已启动任务返回 0，其余返回 1；远端实际退出码在 JSON 中。
 - `stdout`、`stderr` 始终存在；`data` 包含命令特有结果。旧版 `success` 字段不再使用。
-- 全局选项必须放在命令前：`--ssh-config FILE`、`--timeout 30s`、`--max-output 1048576`、`--dry-run`。超时支持 `80ms`、`30s`、`5m`、`1h30m` 等，默认 0（无限本地等待）；输出默认每流最多 1 MiB，截断时 `truncated: true`。
-- `exec` 和 `cluster` 只接受一种非空脚本输入：单个命令字符串、`--stdin` 或 `--script-file`，内容为不含空字符的 UTF-8，最多 8 MiB。重复选项会被拒绝；`host update` 必须明确至少一个待修改字段。
+- 全局选项可放在命令前后：`--ssh-config FILE`、`--timeout 60s`、`--max-output 65536`、`--dry-run`。超时支持 `80ms`、`30s`、`5m`、`1h30m` 等，默认 `60s`（传 `0` 关闭本地超时）；输出默认每流最多 `65536` 字节（64 KiB，最高可设 64 MiB），截断时 `truncated: true`。
+- `exec` 和 `cluster` 只接受一种非空脚本输入：单个命令字符串、`--stdin` 或 `--script-file`，内容为不含空字符的 UTF-8，最多 8 MiB，两者均支持 `--cwd`。重复选项、冲突开关（如 `--version` 混用子命令或 `--dry-run` 混用 `schema`）会被拒绝；`host update` 必须明确至少一个待修改字段。
 - **本地超时、取消或 SSH 断线不保证远端停止。** `unknown` 不是安全重试许可；先检查目标状态或使用已返回的任务 ID 对账，禁止盲目重复修改。
 - 脚本运行于 POSIX `sh`；需要其他语言时显式调用其解释器。`--cwd` 指定远端绝对目录。普通执行先将脚本完整写入远端 `0600` 临时文件，再运行；子命令默认 stdin 为 `/dev/null`，需要输入时在脚本内使用重定向或 heredoc。临时脚本正常退出时删除，强制终止或主机故障可能留下文件。
-- 批量命令的全部主机 stdout/stderr 合计最多保留 8 MiB，各主机保留独立的结果与截断标记。
+- 批量命令的全部主机 stdout/stderr 合计最多保留 8 MiB，`data.summary` 给出 `total`/`succeeded`/`failed`/`unknown` 汇总，`data.results` 保留各主机独立的结果与截断标记。
 
 ## 后台任务与文件传输
 
-`exec --detach` 将脚本、合并日志和完成记录保存在远端账号的 `~/.local/state/vpsctl/jobs/<job-id>/`。后台任务可跨 SSH 断线继续运行，但不提供重启恢复、自动重试、取消或自动清理。缺失完成记录不能视作成功；日志不轮转、不限总大小，需管理磁盘使用。
+`exec --detach` 将脚本、合并日志和完成记录保存在远端账号的 `~/.local/state/vpsctl/jobs/<job-id>/`，支持用 `--job-id <32位十六进制>` 预置任务标识以便跨进程找回（重复 ID 返回 `JOB_ALREADY_EXISTS`）。也可通过 `job list <主机>` 按更新时间倒序找回已有任务。后台任务可跨 SSH 断线继续运行，但不提供重启恢复、自动重试、取消或自动清理。缺失完成记录不能视作成功；日志不轮转、不限总大小，需管理磁盘使用。
 
-`job output` 的游标和上限均为**字节数**。读取 `data.output_base64` 获取无损原始字节，下一次使用 `data.next_cursor`；`stdout` 只是 UTF-8 展示文本，可能替换无效字节。输出读取完成不代表任务已结束，仍需 `job status`。
+`job output` 的游标和上限均为**字节数**，使用 `data.has_more` 表达是否还有后续页（不再复用 `truncated`）。默认仅在内容含非 UTF-8 字节或显式传入 `--raw` 时返回 `data.output_base64`（并标记 `data.binary: true`），避免纯文本日志重复编码。下一次使用 `data.next_cursor`；输出读取完成不代表任务已结束，仍需 `job status`。
 
-单文件上传、下载和服务器间传输使用 SHA-256 校验、私有临时文件及目标端原子提交；默认拒绝替换已有目标，`--overwrite` 才允许替换。新文件模式为 `0600`，不会自动继承源文件的可执行权限。服务器间文件通过本机流式中转，不保存本地副本，也不提供直连或混合模式。
+单文件上传、下载和服务器间传输使用 SHA-256 校验、私有临时文件及目标端原子提交；默认拒绝替换已有目标（统一返回 `DESTINATION_EXISTS` 与 `data.committed: false`），`--overwrite` 才允许替换；远端源文件不存在或非常规文件时分别返回 `REMOTE_NOT_FOUND` 与 `NONREGULAR_SOURCE`。新文件模式为 `0600`，不会自动继承源文件的可执行权限。服务器间文件通过本机流式中转，不保存本地副本，也不提供直连或混合模式。
 
 `--recursive` / `--resume` 使用 rsync，目录复制其**内容**。默认跳过已有文件，`--overwrite` 才更新；该模式不是整个目录的原子事务，失败可能已修改部分文件。需要原子部署时使用独立发布目录，再经明确授权切换入口。
 

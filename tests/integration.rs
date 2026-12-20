@@ -213,21 +213,22 @@ fn check_job(root: &str) {
     let job_id = job["data"]["job_id"].as_str().unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let status = cli(root, &["job", "status", "fixture", job_id]);
-        assert!(status["error"].is_null(), "{status}");
-        if status["status"] == "completed" {
-            assert_eq!(status["exit_code"], 23, "{status}");
+        let status = completed(root, &["job", "status", "fixture", job_id]);
+        if status["data"]["state"] == "failed" {
+            assert_eq!(status["data"]["job_exit_code"], 23, "{status}");
             break;
         }
-        assert_eq!(status["status"], "running", "{status}");
+        assert_eq!(status["data"]["state"], "running", "{status}");
         assert!(Instant::now() < deadline, "job timed out: {status}");
         thread::sleep(Duration::from_millis(50));
     }
     let first = completed(root, &["job", "output", "fixture", job_id, "--limit", "6"]);
     assert_eq!(first["stdout"], "start\n", "{first}");
-    assert_eq!(first["truncated"], true, "{first}");
+    assert_eq!(first["truncated"], false, "{first}");
+    assert_eq!(first["data"]["has_more"], true, "{first}");
     let second = completed(root, &["job", "output", "fixture", job_id, "--cursor", "6"]);
     assert_eq!(second["stdout"], "finish\n", "{second}");
+    assert_eq!(second["data"]["has_more"], false, "{second}");
 }
 
 #[test]

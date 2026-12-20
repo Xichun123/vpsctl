@@ -7,6 +7,37 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-20
+
+### Added
+
+- `exec --job-id <32hex>` (with `--detach`) for crash-recoverable job submission (`JOB_ALREADY_EXISTS` on duplicate ID) and `job list <host> [--limit]` for listing remote detached jobs newest-first.
+- `cluster --cwd <dir>` and structured batch results (`data.summary` + `data.results[]`).
+- Read-only local preflight checks in `--dry-run` (`data.checks`, `data.issues`, `data.warnings`, `data.not_checked`, returning `PREFLIGHT_FAILED` on local blockers without modifying files or connecting).
+- Compact `usage` signatures in `schema` / `--help` outputs (including root and group command listings) and actionable, zero-secret-leak `INVALID_ARGUMENT` messages with `error.field`, valid subcommand listings, and static usage hints.
+- Runtime control-socket directory fallback (`$XDG_RUNTIME_DIR` / `/tmp/vpsctl-t-<uid>`) when `$HOME` exceeds the 100-byte Unix socket path limit, plus parsed `data.pid` on active `tunnel status`.
+- `host show --raw` opt-in flag for full `ssh -G` stdout, and `job output --raw` opt-in flag for forcing `output_base64` on valid UTF-8 chunks.
+
+### Changed
+
+- **Breaking contract improvements for AI agents:**
+  - Removed redundant top-level `list` and `find` aliases (use `host list` and `host find`); made global options (`--ssh-config`, `--timeout`, `--max-output`, `--dry-run`) position-independent and rejected conflicting `--version` / `--dry-run` combinations.
+  - Set safe finite default `--timeout` to `60s` (was `0`) and default `--max-output` to `65536` bytes per stream (was `262144`).
+  - Reordered top-level JSON `Reply` fields so `status`, `exit_code`, `error`, `truncated`, `next`, and `data` always serialize before `stdout` and `stderr`.
+  - Updated `schema` to emit `global_options` only at root (omitting repeated globals from subcommand schemas), hid duplicate `help` from root listings while keeping `vpsctl help` as an alias, and added `summary`, `usage`, `returns`, `errors`, `notes`, and `example`.
+  - Decoupled `job status` query success from remote job exit code: successful queries exit `0` and report `data.state` (`running`, `completed`, `failed`, `unknown`) and `data.job_exit_code`, emitting `next.argv` to `job output` on failed jobs.
+  - Replaced `truncated` pagination overload in `job output` with `data.has_more`, omitting `output_base64` on valid UTF-8 unless `--raw` is passed (binary chunks auto-include `output_base64` and `data.binary: true`).
+  - Made `host show` return compact structured `data.resolved` (`hostname`, `user`, `port`, `proxyjump`, `identitiesonly`, `forwardagent`, `identityfile`) and `defined_in_config` by default without dumping full raw `ssh -G` stdout unless `--raw` is set.
+  - Updated the bundled Agent Skill (`skills/vpsctl/`) and README to match `v0.6.0`.
+
+### Fixed
+
+- `host delete` now removes preceding `# vpsctl-labels:` comments so deleted hosts' labels do not graft onto the next host block.
+- `safe_dir` now accepts canonical OS system symlinks (`/tmp`, `/var`, `/etc`) on macOS and Linux.
+- `tunnel start` cleans up orphaned SSH control masters (`-O exit`) and removes stale state when `-O forward` fails (`TUNNEL_FORWARD_FAILED`, `data.cleaned_up`), `tunnel stop` reports `TUNNEL_STOP_FAILED`, `tunnel status` reports inactive tunnels with CLI exit `0` and `data.active: false`, and tunnel `next.argv` preserves explicit `--timeout`.
+- Routed `key verify` and `tunnel start` through SSH diagnostic capture (`-E`) and expanded connection failure classification (`Permission denied (`, `Too many authentication failures`, `UNPROTECTED PRIVATE KEY FILE`, `Operation timed out`, `Connection timed out`, `Network is unreachable`, `No address associated with hostname`).
+- Classified single-file transfer and remote source probe failures cleanly (`REMOTE_NOT_FOUND`, `NONREGULAR_SOURCE`, `DESTINATION_EXISTS`, `NONREGULAR_TARGET`, `SIZE_MISMATCH`, `CHECKSUM_MISMATCH`, `TRANSFER_FAILED`, `data.committed`) and preserved source `stderr` / `source_error` on dual-failure `transfer`; mapped remote `key` errors to `UNSAFE_STORAGE`, `LOCKED`, `BACKUP_NOT_FOUND`, `ALREADY_EXISTS` with `data.changed` / `data.restored`.
+
 ## [0.5.1] - 2026-12-12
 
 ### Changed
@@ -72,7 +103,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - Local project profiles, remote state snapshots, compact Agent context, and explicit refresh operations.
 - Recorded project mutations through `vpsctl apply` and supplemental change journal entries.
 
-[Unreleased]: https://github.com/Xichun123/vpsctl/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/Xichun123/vpsctl/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/Xichun123/vpsctl/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/Xichun123/vpsctl/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/Xichun123/vpsctl/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/Xichun123/vpsctl/compare/v0.3.0...v0.4.0

@@ -110,9 +110,19 @@ fn show_uses_only_explicit_inspected_config_or_dev_null() {
     let home = Home::new();
     home.ssh_script("printf '%s\\n' \"$@\"");
     for (args, path) in [
-        (&["host", "show", "target"][..], Path::new("/dev/null")),
         (
-            &["--ssh-config", ".ssh/config", "host", "show", "target"][..],
+            &["host", "show", "target", "--raw"][..],
+            Path::new("/dev/null"),
+        ),
+        (
+            &[
+                "--ssh-config",
+                ".ssh/config",
+                "host",
+                "show",
+                "target",
+                "--raw",
+            ][..],
             home.config.as_path(),
         ),
     ] {
@@ -139,10 +149,90 @@ fn show_resolves_with_local_ssh_without_connecting() {
 exec /usr/bin/ssh "$@""#,
     );
     let reply = home.invoke(&["--timeout", "5s", "host", "show", "target"], None);
-    let output = reply["stdout"].as_str().unwrap();
+    assert_eq!(
+        reply["stdout"], "",
+        "compact host show omits raw ssh -G stdout"
+    );
+    assert_eq!(reply["data"]["defined_in_config"], true);
+    assert_eq!(reply["data"]["resolved"]["hostname"], "192.0.2.1");
+    assert_eq!(reply["data"]["resolved"]["user"], "alice");
+    assert_eq!(reply["data"]["resolved"]["port"], 2222);
+
+    let raw = home.invoke(
+        &["--timeout", "5s", "host", "show", "target", "--raw"],
+        None,
+    );
+    let output = raw["stdout"].as_str().unwrap();
     for expected in ["hostname 192.0.2.1", "user alice", "port 2222"] {
         assert!(output.lines().any(|line| line == expected), "{output}");
     }
+    assert_eq!(raw["data"]["resolved"]["hostname"], "192.0.2.1");
+
+    let missing = home.invoke(&["--timeout", "5s", "host", "show", "unknown-host"], None);
+    assert_eq!(missing["data"]["defined_in_config"], false);
+}
+
+#[test]
+fn delete_removes_preceding_labels_without_reattaching_to_next_host() {
+    let home = Home::new();
+    home.write(
+        "# vpsctl-labels: production critical\nHost prod-01\n    HostName 192.0.2.10\n\nHost dev-01\n    HostName 192.0.2.20\n",
+    );
+    assert_eq!(
+        home.ok(&["host", "find", "production"])
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    home.ok(&["host", "delete", "--alias", "prod-01"]);
+    assert_eq!(home.ok(&["host", "find", "production"]), json!([]));
+    assert_eq!(
+        home.ok(&["host", "list"]),
+        json!([{"alias": "dev-01", "source": home.config}])
+    );
+
+    home.write(
+        "# vpsctl-labels: production\nHost prod-01\n    HostName 192.0.2.10\n\n# vpsctl-labels: staging\nHost dev-01\n    HostName 192.0.2.20\n",
+    );
+    home.ok(&["host", "delete", "--alias", "prod-01"]);
+    assert_eq!(home.ok(&["host", "find", "production"]), json!([]));
+    assert_eq!(
+        home.ok(&["host", "find", "staging"]),
+        json!([{"alias": "dev-01", "source": home.config, "labels": ["staging"]}])
+    );
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn safe_dir_allows_system_tmp_symlink_on_macos() {
+    let home = Home::new();
+    let dir = tempfile::Builder::new()
+        .prefix("vpsctl-macos-tmp-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let symlinked_cfg = Path::new("/tmp")
+        .join(dir.path().file_name().unwrap())
+        .join("ssh_config");
+    let cfg_str = symlinked_cfg.to_str().unwrap();
+    home.ok(&[
+        "--ssh-config",
+        cfg_str,
+        "host",
+        "add",
+        "--alias",
+        "mac-box",
+        "--hostname",
+        "192.0.2.50",
+    ]);
+    home.ok(&[
+        "--ssh-config",
+        cfg_str,
+        "host",
+        "delete",
+        "--alias",
+        "mac-box",
+    ]);
 }
 
 #[test]

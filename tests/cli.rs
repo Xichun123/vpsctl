@@ -23,13 +23,16 @@ for arg do
 done
 case "$host" in
     auth) echo 'Permission denied (publickey).' >> "$diagnostic"; exit 255;;
+    password) echo 'Permission denied (password).' >> "$diagnostic"; exit 255;;
     changed) echo 'Host key verification failed.' >> "$diagnostic"; exit 255;;
     refused) echo 'Connection refused' >> "$diagnostic"; exit 255;;
+    timedout) echo 'Operation timed out' >> "$diagnostic"; exit 255;;
     missing) exit 0;;
     lingering) cat >/dev/null; printf partial; sleep 2 & exit 255;;
     drop) echo 'Permission denied (publickey).' >&2; exit 255;;
     short) head -c 19 | /bin/sh -c "$last"; exit $?;;
     corrupt) case "$last" in 'cat -- '*) printf 'wrong bytes'; exit 0;; esac;;
+    srcfail) case "$last" in 'cat -- '*) echo 'source read denied' >&2; exit 1;; esac;;
 esac
 exec /bin/sh -c "$last"
 "#,
@@ -66,6 +69,19 @@ exec /bin/sh -c "$last"
             String::from_utf8_lossy(&output.stderr)
         );
         let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let raw = std::str::from_utf8(&output.stdout).unwrap();
+        assert!(
+            raw.starts_with("{\"status\":"),
+            "status must be first top-level field: {raw}"
+        );
+        let status_pos = raw.find("\"status\":").unwrap();
+        let error_pos = raw.find("\"error\":").unwrap();
+        let stdout_pos = raw.rfind("\"stdout\":").unwrap();
+        let stderr_pos = raw.rfind("\"stderr\":").unwrap();
+        assert!(
+            status_pos < error_pos && error_pos < stdout_pos && stdout_pos < stderr_pos,
+            "top-level control fields must precede stdout/stderr: {raw}"
+        );
         for field in [
             "status",
             "exit_code",
@@ -94,7 +110,45 @@ exec /bin/sh -c "$last"
 #[test]
 fn schema_and_help_share_the_parser() {
     let fixture = Fixture::new();
+    let root = fixture.run(&["schema"]);
+    let commands = root["data"]["commands"].as_array().unwrap();
+    assert!(commands.iter().any(|item| item["name"] == "host"
+        && item["effect"].is_string()
+        && item["usage"] == "vpsctl host <list|find|show|add|update|delete>"
+        && item["summary"].is_string()));
+    assert!(
+        !commands
+            .iter()
+            .any(|item| item["name"] == "list" || item["name"] == "find" || item["name"] == "help")
+    );
+    assert_eq!(root["data"]["example"], "vpsctl host list");
+    assert!(
+        root["data"]["usage"]
+            .as_str()
+            .unwrap()
+            .contains("--help and schema are identical")
+    );
+    let globals = root["data"]["global_options"].as_array().unwrap();
+    assert!(
+        globals
+            .iter()
+            .any(|arg| arg["name"] == "timeout" && arg["default"] == "60s")
+    );
+    assert!(
+        globals
+            .iter()
+            .any(|arg| arg["name"] == "max-output" && arg["default"] == "65536")
+    );
+
     let schema = fixture.run(&["schema", "exec"]);
+    assert!(schema["data"].get("global_options").is_none());
+    assert!(
+        schema["data"]["usage"]
+            .as_str()
+            .unwrap()
+            .starts_with("vpsctl exec <host> (<command>|--script-file <script-file>|--stdin)")
+    );
+    assert_eq!(schema, fixture.run(&["help", "exec"]));
     let invalid = fixture.run(&["exec", "fixture", "--stdin", "secret"]);
     assert_eq!(invalid["next"]["argv"], json!(["schema", "exec"]));
     assert_eq!(schema, fixture.run(&["exec", "--help"]));
@@ -102,6 +156,15 @@ fn schema_and_help_share_the_parser() {
         schema["data"]["exactly_one"],
         json!(["command", "script-file", "stdin"])
     );
+    assert!(schema["data"]["returns"].is_array());
+    assert!(schema["data"]["errors"].is_array());
+    assert!(schema["data"]["example"].is_string());
+
+    let job_group = fixture.run(&["schema", "job"]);
+    assert!(job_group["data"].get("global_options").is_none());
+    let job_cmds = job_group["data"]["commands"].as_array().unwrap();
+    assert!(job_cmds.iter().any(|item| item["name"] == "output"
+        && item["usage"] == "vpsctl job output <host> <id> [--cursor 0] [--limit 65536] [--raw]"));
     assert_eq!(
         fixture.run(&["job", "output", "--help"])["data"]["command"],
         "job output"
@@ -115,6 +178,17 @@ fn schema_and_help_share_the_parser() {
         fixture.run(&["schema", "invalid"])["error"]["code"],
         "INVALID_ARGUMENT"
     );
+    assert_eq!(
+        fixture.run(&["--version", "exec", "local", "true"])["error"]["code"],
+        "INVALID_ARGUMENT"
+    );
+    assert_eq!(
+        fixture.run(&["--dry-run", "schema", "exec"])["error"]["code"],
+        "INVALID_ARGUMENT"
+    );
+    let post_global = fixture.run(&["exec", "local", "--max-output", "3", "printf abcdef"]);
+    assert_eq!(post_global["stdout"], "abc");
+    assert_eq!(post_global["truncated"], true);
 }
 
 #[test]
@@ -168,7 +242,11 @@ fn rsync_is_explicit_and_private_and_reports_partial_failure() {
 #[test]
 fn dry_run_has_no_external_effects_or_script_echo() {
     let fixture = Fixture::new();
-    let before = fs::read_dir(fixture.0.path()).unwrap().count();
+    let root = fixture.0.path();
+    fs::write(root.join("ok.sh"), "printf ok").unwrap();
+    fs::write(root.join("payload.bin"), "abc").unwrap();
+    fs::write(root.join("key.pub"), "ssh-ed25519 YWJj\n").unwrap();
+    let before = fs::read_dir(root).unwrap().count();
     for args in [
         &[
             "host",
@@ -181,35 +259,87 @@ fn dry_run_has_no_external_effects_or_script_echo() {
         &["host", "show", "web"],
         &["exec", "web", "--stdin"],
         &["exec", "web", "--detach", "touch secret"],
-        &["cluster", "--hosts", "web,db", "--script-file", "missing"],
+        &["cluster", "--hosts", "web,db", "--script-file", "ok.sh"],
         &["tunnel", "list"],
-        &["upload", "web", "missing", "/file", "--overwrite"],
-        &["key", "add", "web", "--public-key", "missing"],
+        &["upload", "web", "payload.bin", "/file", "--overwrite"],
+        &["key", "add", "web", "--public-key", "key.pub"],
         &["job", "status", "web", "0123456789abcdef0123456789abcdef"],
     ] {
         let result = fixture.run(&[&["--dry-run"][..], args].concat());
+        assert_eq!(result["status"], "completed", "{args:?}: {result}");
         assert_eq!(result["data"]["executed"], false, "{args:?}: {result}");
+        assert_eq!(result["data"]["preflight_ok"], true, "{args:?}: {result}");
+        assert!(
+            result["data"]["ssh_config"]
+                .as_str()
+                .unwrap()
+                .ends_with(".ssh/config"),
+            "{args:?}: {result}"
+        );
+        assert!(result["data"]["not_checked"].is_array());
         assert!(!result.to_string().contains("secret"));
     }
-    assert_eq!(fs::read_dir(fixture.0.path()).unwrap().count(), before);
+    for args in [
+        &["cluster", "--hosts", "web,db", "--script-file", "missing"][..],
+        &["upload", "web", "missing", "/file"],
+        &["download", "web", "/remote", "payload.bin"],
+        &["key", "add", "web", "--public-key", "missing"],
+        &["host", "delete", "--alias", "nonexistent"],
+    ] {
+        let result = fixture.run(&[&["--dry-run"][..], args].concat());
+        assert_eq!(
+            result["error"]["code"], "PREFLIGHT_FAILED",
+            "{args:?}: {result}"
+        );
+        assert_eq!(result["data"]["dry_run"], true, "{args:?}: {result}");
+        assert_eq!(result["data"]["executed"], false, "{args:?}: {result}");
+        assert_eq!(result["data"]["preflight_ok"], false, "{args:?}: {result}");
+        assert!(!result["data"]["issues"].as_array().unwrap().is_empty());
+    }
+    assert_eq!(fs::read_dir(root).unwrap().count(), before);
 }
 
 #[test]
 fn invalid_requests_fail_before_ssh_in_both_modes() {
     let fixture = Fixture::new();
-    for args in [
-        &["--timeout", "invalid", "exec", "web", "true"][..],
-        &["--max-output", "0", "exec", "web", "true"],
-        &["exec", "web", "--stdin", "secret"],
-        &["exec", "web", "secret", "extra"],
-        &["exec", "--", "-oBad", "true"],
-        &["exec", "web", "--cwd", "relative", "true"],
-        &["cluster", "--hosts", "host,host", "secret"],
-        &["cluster", "--hosts", "host", "--parallel", "65", "secret"],
-        &["download", "web", "relative", "dest"],
-        &["upload", "web", "source", "/"],
-        &["transfer", "web", "/a", "web", "/a"],
-        &["host", "update", "--alias", "web"],
+    for (args, expected_field) in [
+        (
+            &["--timeout", "invalid", "exec", "web", "true"][..],
+            Some("timeout"),
+        ),
+        (
+            &["--max-output", "0", "exec", "web", "true"],
+            Some("max-output"),
+        ),
+        (&["exec", "web", "--stdin", "secret"], None),
+        (&["exec", "web", "secret", "extra"], None),
+        (&["exec", "--", "-oBad", "true"], Some("host")),
+        (&["exec", "web", "--cwd", "relative", "true"], Some("cwd")),
+        (
+            &[
+                "exec",
+                "web",
+                "--job-id",
+                "0123456789abcdef0123456789abcdef",
+                "true",
+            ],
+            Some("detach"),
+        ),
+        (
+            &["cluster", "--hosts", "host,host", "secret"],
+            Some("hosts"),
+        ),
+        (
+            &["cluster", "--hosts", "host", "--parallel", "65", "secret"],
+            Some("parallel"),
+        ),
+        (&["download", "web", "relative", "dest"], Some("remote")),
+        (&["upload", "web", "source", "/"], Some("remote")),
+        (
+            &["transfer", "web", "/a", "web", "/a"],
+            Some("destination-path"),
+        ),
+        (&["host", "update", "--alias", "web"], None),
     ] {
         for flags in [&[][..], &["--dry-run"]] {
             let result = fixture.run(&[flags, args].concat());
@@ -217,10 +347,46 @@ fn invalid_requests_fail_before_ssh_in_both_modes() {
                 result["error"]["code"], "INVALID_ARGUMENT",
                 "{args:?}: {result}"
             );
+            if let Some(field) = expected_field {
+                assert_eq!(result["error"]["field"], field, "{args:?}: {result}");
+            }
             assert_eq!(result["next"]["action"], "check_schema");
             assert!(!result.to_string().contains("secret"));
         }
     }
+    let empty_stdin = fixture.invoke(&["exec", "web", "--stdin"], b"");
+    assert_eq!(empty_stdin["error"]["code"], "INVALID_ARGUMENT");
+    assert_eq!(empty_stdin["error"]["field"], "stdin");
+    assert_eq!(empty_stdin["next"]["argv"], json!(["schema", "exec"]));
+
+    let bad_sub = fixture.run(&["host", "resolve", "edge-01"]);
+    assert_eq!(bad_sub["error"]["code"], "INVALID_ARGUMENT");
+    let bad_sub_msg = bad_sub["error"]["message"].as_str().unwrap();
+    assert!(
+        bad_sub_msg.contains("valid subcommands: list, find, show, add, update, delete"),
+        "{bad_sub}"
+    );
+    assert!(!bad_sub.to_string().contains("edge-01"));
+
+    let json_flag = fixture.run(&["host", "list", "--json"]);
+    assert_eq!(json_flag["error"]["code"], "INVALID_ARGUMENT");
+    assert!(
+        json_flag["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("always outputs JSON"),
+        "{json_flag}"
+    );
+
+    let extra_exec = fixture.run(&["exec", "web", "--", "sh", "-c", "secret"]);
+    assert_eq!(extra_exec["error"]["code"], "INVALID_ARGUMENT");
+    let extra_msg = extra_exec["error"]["message"].as_str().unwrap();
+    assert!(
+        extra_msg.contains("POSIX sh script string") && extra_msg.contains("usage: vpsctl exec"),
+        "{extra_exec}"
+    );
+    assert!(!extra_exec.to_string().contains("secret"));
+
     assert!(!fixture.0.path().join("calls").exists());
 }
 
@@ -252,8 +418,10 @@ fn transport_and_remote_exit_codes_are_distinct() {
     }
     for (host, code) in [
         ("auth", "AUTH_FAILED"),
+        ("password", "AUTH_FAILED"),
         ("changed", "HOST_KEY_REJECTED"),
         ("refused", "CONNECT_FAILED"),
+        ("timedout", "CONNECT_FAILED"),
         ("missing", "OUTCOME_UNKNOWN"),
         ("drop", "OUTCOME_UNKNOWN"),
     ] {
@@ -328,19 +496,26 @@ fn batch_is_ordered_and_reports_partial_results() {
             "first,auth,drop,last",
             "--parallel",
             "2",
+            "--cwd",
+            "/",
             "--stdin",
         ],
         b"printf ok",
     );
     assert_eq!(result["error"]["code"], "BATCH_FAILED");
     assert_eq!(result["next"]["action"], "inspect_each_host");
+    assert_eq!(
+        result["data"]["summary"],
+        json!({"total": 4, "succeeded": 2, "failed": 1, "unknown": 1})
+    );
+    let results = &result["data"]["results"];
     for (index, host) in ["first", "auth", "drop", "last"].iter().enumerate() {
-        assert_eq!(result["data"][index]["host"], *host);
+        assert_eq!(results[index]["host"], *host);
     }
-    assert_eq!(result["data"][0]["result"]["stdout"], "ok");
-    assert_eq!(result["data"][1]["result"]["error"]["code"], "AUTH_FAILED");
-    assert_eq!(result["data"][2]["result"]["status"], "unknown");
-    assert_eq!(result["data"][3]["result"]["stdout"], "ok");
+    assert_eq!(results[0]["result"]["stdout"], "ok");
+    assert_eq!(results[1]["result"]["error"]["code"], "AUTH_FAILED");
+    assert_eq!(results[2]["result"]["status"], "unknown");
+    assert_eq!(results[3]["result"]["stdout"], "ok");
 }
 
 #[test]
@@ -390,7 +565,10 @@ fn download_verifies_bytes_and_protects_existing_destination() {
         &["transfer", "local", path, "other", target],
     ] {
         let rejected = fixture.run(args);
-        assert_ne!(rejected["exit_code"], 0, "{rejected}");
+        assert_eq!(rejected["status"], "failed", "{rejected}");
+        assert_eq!(rejected["error"]["code"], "NONREGULAR_TARGET", "{rejected}");
+        assert!(rejected["exit_code"].is_null());
+        assert_eq!(rejected["data"]["committed"], false);
         assert!(
             rejected["stderr"]
                 .as_str()
@@ -398,7 +576,51 @@ fn download_verifies_bytes_and_protects_existing_destination() {
                 .contains("nonregular destination")
         );
     }
-    assert_eq!(fs::read_dir(directory).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+    let existing = home.join("existing");
+    fs::write(&existing, "keep").unwrap();
+    let rejected = fixture.run(&["upload", "local", path, existing.to_str().unwrap()]);
+    assert_eq!(rejected["status"], "failed", "{rejected}");
+    assert_eq!(
+        rejected["error"]["code"], "DESTINATION_EXISTS",
+        "{rejected}"
+    );
+    assert_eq!(rejected["data"]["committed"], false);
+    assert_eq!(fs::read(&existing).unwrap(), b"keep");
+    let missing_src = fixture.run(&[
+        "download",
+        "local",
+        home.join("does-not-exist").to_str().unwrap(),
+        "never-downloaded",
+    ]);
+    assert_eq!(missing_src["status"], "failed", "{missing_src}");
+    assert_eq!(
+        missing_src["error"]["code"], "REMOTE_NOT_FOUND",
+        "{missing_src}"
+    );
+    assert!(missing_src["exit_code"].is_null());
+
+    let dir_src = fixture.run(&["download", "local", target, "never-downloaded"]);
+    assert_eq!(dir_src["status"], "failed", "{dir_src}");
+    assert_eq!(dir_src["error"]["code"], "NONREGULAR_SOURCE", "{dir_src}");
+    assert!(dir_src["exit_code"].is_null());
+
+    let src_fail = fixture.run(&[
+        "transfer",
+        "srcfail",
+        path,
+        "local",
+        home.join("never-created").to_str().unwrap(),
+    ]);
+    assert_eq!(src_fail["status"], "failed", "{src_fail}");
+    assert_eq!(src_fail["error"]["code"], "SIZE_MISMATCH", "{src_fail}");
+    assert!(
+        src_fail["stderr"]
+            .as_str()
+            .unwrap()
+            .contains("source read denied"),
+        "{src_fail}"
+    );
 }
 
 #[test]
@@ -414,7 +636,13 @@ fn verified_upload_and_cross_host_stream() {
     assert_eq!(fixture.run(&upload)["exit_code"], 0);
     let payload = vec![0xab; 1024 * 1024];
     fs::write(home.join("local"), &payload).unwrap();
-    assert_ne!(fixture.run(&upload)["exit_code"], 0);
+    let existing = fixture.run(&upload);
+    assert_eq!(existing["status"], "failed", "{existing}");
+    assert_eq!(
+        existing["error"]["code"], "DESTINATION_EXISTS",
+        "{existing}"
+    );
+    assert_eq!(existing["data"]["committed"], false);
     assert_eq!(fs::read(&dest).unwrap(), b"first");
     assert_eq!(
         fixture.run(&[&upload[..], &["--overwrite"]].concat())["exit_code"],

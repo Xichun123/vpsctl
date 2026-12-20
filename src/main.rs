@@ -34,20 +34,22 @@ enum Status {
 struct Problem {
     code: &'static str,
     message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    field: Option<String>,
 }
 
 #[derive(Serialize)]
 struct Reply {
     status: Status,
     exit_code: Option<i32>,
-    stdout: String,
-    stderr: String,
     error: Option<Problem>,
     truncated: bool,
     #[serde(skip_serializing_if = "Value::is_null")]
-    data: Value,
-    #[serde(skip_serializing_if = "Value::is_null")]
     next: Value,
+    #[serde(skip_serializing_if = "Value::is_null")]
+    data: Value,
+    stdout: String,
+    stderr: String,
 }
 
 impl Reply {
@@ -55,12 +57,12 @@ impl Reply {
         Self {
             status: Status::Completed,
             exit_code: Some(0),
-            stdout: String::new(),
-            stderr: String::new(),
             error: None,
             truncated: false,
-            data,
             next: Value::Null,
+            data,
+            stdout: String::new(),
+            stderr: String::new(),
         }
     }
 
@@ -69,6 +71,22 @@ impl Reply {
         self.error = Some(Problem {
             code,
             message: message.to_string(),
+            field: None,
+        });
+    }
+
+    fn set_error_field(
+        &mut self,
+        status: Status,
+        code: &'static str,
+        field: impl Into<String>,
+        message: impl ToString,
+    ) {
+        self.status = status;
+        self.error = Some(Problem {
+            code,
+            message: message.to_string(),
+            field: Some(field.into()),
         });
     }
 
@@ -81,6 +99,13 @@ impl Reply {
 
     fn invalid(message: impl ToString) -> Self {
         Self::failure("INVALID_ARGUMENT", message)
+    }
+
+    fn invalid_field(field: impl Into<String>, message: impl ToString) -> Self {
+        let mut reply = Self::success(Value::Null);
+        reply.set_error_field(Status::Failed, "INVALID_ARGUMENT", field, message);
+        reply.exit_code = None;
+        reply
     }
 
     fn ok(&self) -> bool {

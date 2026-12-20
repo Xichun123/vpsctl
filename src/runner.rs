@@ -139,7 +139,14 @@ fn connection_failure(log: &Capture) -> Reply {
             "HOST_KEY_REJECTED",
             "verify the fingerprint independently and provision known_hosts",
         )
-    } else if text.contains("Permission denied (publickey") {
+    } else if [
+        "Permission denied (",
+        "Too many authentication failures",
+        "UNPROTECTED PRIVATE KEY FILE",
+    ]
+    .iter()
+    .any(|message| text.contains(message))
+    {
         Reply::failure(
             "AUTH_FAILED",
             "configure a key or unlock it in ssh-agent; passwords are disabled",
@@ -148,6 +155,10 @@ fn connection_failure(log: &Capture) -> Reply {
         "Could not resolve hostname",
         "Connection refused",
         "No route to host",
+        "Connection timed out",
+        "Operation timed out",
+        "Network is unreachable",
+        "No address associated with hostname",
     ]
     .iter()
     .any(|message| text.contains(message))
@@ -191,6 +202,22 @@ impl App {
             .stdin(Stdio::null())
             .stdout(Stdio::piped());
         self.run_process(command, None, None)
+    }
+
+    pub fn ssh_direct(&self, args: &[String]) -> Reply {
+        let log = match NamedTempFile::new() {
+            Ok(log) => log,
+            Err(error) => return Reply::failure("LOCAL_IO", error),
+        };
+        let mut command = Command::new("ssh");
+        command
+            .arg("-E")
+            .arg(log.path())
+            .args(["-o", "LogLevel=ERROR"])
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped());
+        self.run_process(command, Some(log), None)
     }
 
     fn ssh(

@@ -41,6 +41,7 @@ fn requested_fields(args: &Args) -> Option<Fields> {
 struct Layout {
     insert: usize,
     target: Option<std::ops::Range<usize>>,
+    label_ranges: Vec<std::ops::Range<usize>>,
     comments: String,
     fields: Fields,
 }
@@ -50,9 +51,14 @@ fn inspect(text: &str, alias: &str, adding: bool) -> Result<Layout, String> {
     let mut offset = 0;
     let mut global = true;
     let mut active = false;
+    let mut pending_labels: Vec<std::ops::Range<usize>> = Vec::new();
     for line in text.split_inclusive('\n') {
         let start = offset;
         offset += line.len();
+        if !active && line.trim().starts_with("# vpsctl-labels:") {
+            pending_labels.push(start..offset);
+            continue;
+        }
         let tokens = words(line)?;
         let Some((key, values)) = tokens.split_first() else {
             if active {
@@ -79,6 +85,9 @@ fn inspect(text: &str, alias: &str, adding: bool) -> Result<Layout, String> {
                         return Err("duplicate Host blocks".into());
                     }
                     layout.target = Some(start..text.len());
+                    layout.label_ranges = std::mem::take(&mut pending_labels);
+                } else {
+                    pending_labels.clear();
                 }
             }
             _ if global => layout.insert = offset,
@@ -101,6 +110,88 @@ fn inspect(text: &str, alias: &str, adding: bool) -> Result<Layout, String> {
         }
     }
     Ok(layout)
+}
+
+fn strip_ranges(prefix: &str, ranges: &[std::ops::Range<usize>]) -> String {
+    if ranges.is_empty() {
+        return prefix.to_owned();
+    }
+    let mut out = String::with_capacity(prefix.len());
+    let mut cursor = 0;
+    for range in ranges {
+        if range.start >= cursor && range.end <= prefix.len() {
+            out.push_str(&prefix[cursor..range.start]);
+            cursor = range.end;
+        }
+    }
+    out.push_str(&prefix[cursor..]);
+    out
+}
+
+pub(super) fn preflight(path: &Path, op: &str, args: &Args) -> serde_json::Value {
+    let alias = args.get("alias");
+    let lock_path = path.with_added_extension("vpsctl-lock");
+    let locked = lock_path.exists();
+    let mut issues = Vec::new();
+    let mut push = |code: &str, field: Option<&str>, message: String| {
+        let mut entry = json!({"code": code, "message": message});
+        if let Some(field) = field {
+            entry["field"] = json!(field);
+        }
+        issues.push(entry);
+    };
+    if locked {
+        push(
+            "LOCKED",
+            Some("ssh-config"),
+            format!("lock file exists: {}", lock_path.display()),
+        );
+    }
+    if let Err(error) = regular_or_missing(path) {
+        push("CONFIG_ERROR", Some("ssh-config"), error.to_string());
+    }
+    let (exists, original) = match fs::read_to_string(path) {
+        Ok(text) => (true, text),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (false, String::new()),
+        Err(error) => {
+            push("CONFIG_ERROR", Some("ssh-config"), error.to_string());
+            (false, String::new())
+        }
+    };
+    let mut alias_exists = false;
+    let mut editable = true;
+    match inspect(&original, alias, op == "add") {
+        Ok(layout) => {
+            alias_exists = layout.target.is_some();
+            if op == "add" && alias_exists {
+                push(
+                    "ALREADY_EXISTS",
+                    Some("alias"),
+                    "alias already exists".into(),
+                );
+            } else if op != "add" && !alias_exists {
+                push(
+                    "NOT_FOUND",
+                    Some("alias"),
+                    "alias not found in writable config".into(),
+                );
+            }
+        }
+        Err(error) => {
+            editable = false;
+            push("UNSAFE_CONFIG", Some("ssh-config"), error);
+        }
+    }
+    json!({
+        "checks": {
+            "config": path,
+            "config_exists": exists,
+            "alias_exists": alias_exists,
+            "editable": editable,
+            "locked": locked,
+        },
+        "issues": issues,
+    })
 }
 
 pub(super) fn apply(path: &Path, op: &str, args: &Args) -> io::Result<Reply> {
@@ -146,7 +237,11 @@ pub(super) fn apply(path: &Path, op: &str, args: &Args) -> io::Result<Reply> {
         }
         (_, Some(range)) => range,
     };
-    let mut result = original[..range.start].to_owned();
+    let mut result = if op == "delete" {
+        strip_ranges(&original[..range.start], &layout.label_ranges)
+    } else {
+        original[..range.start].to_owned()
+    };
     if op != "delete" {
         if !result.is_empty() && !result.ends_with('\n') {
             result.push('\n');

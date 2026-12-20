@@ -46,7 +46,7 @@ pub fn run(app: &App, op: &str, args: &Args) -> Reply {
             }
             Reply::success(json!(inventory.entries))
         }
-        "show" => resolved(app, args.get("host")),
+        "show" => resolved(app, args.get("host"), args.flag("raw")),
         "add" | "update" | "delete" => config_path(app)
             .and_then(|path| edit::apply(&path, op, args))
             .unwrap_or_else(config_error),
@@ -54,7 +54,85 @@ pub fn run(app: &App, op: &str, args: &Args) -> Reply {
     }
 }
 
-pub fn resolved(app: &App, host: &str) -> Reply {
+pub fn resolved_config_path(app: &App) -> io::Result<PathBuf> {
+    config_path(app)
+}
+
+pub fn alias_defined(app: &App, host: &str) -> Result<bool, String> {
+    let path = config_path(app).map_err(|err| err.to_string())?;
+    let inventory = scan::read(&path).map_err(|err| err.to_string())?;
+    Ok(inventory
+        .entries
+        .iter()
+        .any(|entry| entry.alias.eq_ignore_ascii_case(host)))
+}
+
+pub fn has_match_stanza(app: &App) -> Result<bool, String> {
+    let path = config_path(app).map_err(|err| err.to_string())?;
+    let inventory = scan::read(&path).map_err(|err| err.to_string())?;
+    Ok(inventory.has_match)
+}
+
+pub fn preflight_edit(app: &App, op: &str, args: &Args) -> serde_json::Value {
+    match config_path(app) {
+        Ok(path) => edit::preflight(&path, op, args),
+        Err(error) => json!({
+            "checks": {"editable": false},
+            "issues": [{"code": "CONFIG_ERROR", "field": "ssh-config", "message": error.to_string()}],
+        }),
+    }
+}
+
+fn parse_resolved_fields(stdout: &str) -> serde_json::Value {
+    let mut hostname = None;
+    let mut user = None;
+    let mut port = None;
+    let mut proxyjump = None;
+    let mut identitiesonly = None;
+    let mut forwardagent = None;
+    let mut identityfiles: Vec<String> = Vec::new();
+    for line in stdout.lines() {
+        let Some((key, value)) = line.split_once(' ') else {
+            continue;
+        };
+        let value = value.trim();
+        match key.to_ascii_lowercase().as_str() {
+            "hostname" if hostname.is_none() => hostname = Some(value.to_owned()),
+            "user" if user.is_none() => user = Some(value.to_owned()),
+            "port" if port.is_none() => port = value.parse::<u16>().ok(),
+            "proxyjump" if proxyjump.is_none() => proxyjump = Some(value.to_owned()),
+            "identitiesonly" if identitiesonly.is_none() => identitiesonly = Some(value.to_owned()),
+            "forwardagent" if forwardagent.is_none() => forwardagent = Some(value.to_owned()),
+            "identityfile" => identityfiles.push(value.to_owned()),
+            _ => {}
+        }
+    }
+    let mut resolved = serde_json::Map::new();
+    if let Some(value) = hostname {
+        resolved.insert("hostname".into(), json!(value));
+    }
+    if let Some(value) = user {
+        resolved.insert("user".into(), json!(value));
+    }
+    if let Some(value) = port {
+        resolved.insert("port".into(), json!(value));
+    }
+    if let Some(value) = proxyjump {
+        resolved.insert("proxyjump".into(), json!(value));
+    }
+    if let Some(value) = identitiesonly {
+        resolved.insert("identitiesonly".into(), json!(value));
+    }
+    if let Some(value) = forwardagent {
+        resolved.insert("forwardagent".into(), json!(value));
+    }
+    if !identityfiles.is_empty() {
+        resolved.insert("identityfile".into(), json!(identityfiles));
+    }
+    serde_json::Value::Object(resolved)
+}
+
+pub fn resolved(app: &App, host: &str, raw: bool) -> Reply {
     let path = match config_path(app) {
         Ok(path) => path,
         Err(error) => return config_error(error),
@@ -69,6 +147,10 @@ pub fn resolved(app: &App, host: &str) -> Reply {
             "show and key verify refuse Match stanzas; ssh -G may execute Match exec",
         );
     }
+    let defined_in_config = inventory
+        .entries
+        .iter()
+        .any(|entry| entry.alias.eq_ignore_ascii_case(host));
     let config = if inventory.missing && app.config.is_empty() {
         "/dev/null".to_owned()
     } else {
@@ -76,10 +158,23 @@ pub fn resolved(app: &App, host: &str) -> Reply {
     };
     let mut options = app.clone();
     options.config.clear();
-    let mut args = vec!["-G".into(), "-F".into(), config];
+    let mut args = vec!["-G".into(), "-F".into(), config.clone()];
     args.extend(options.ssh_options());
     args.push(host.into());
-    app.local("ssh", &args)
+    let mut reply = app.local("ssh", &args);
+    if reply.ok() {
+        let fields = parse_resolved_fields(&reply.stdout);
+        reply.data = json!({
+            "host": host,
+            "defined_in_config": defined_in_config,
+            "ssh_config": config,
+            "resolved": fields,
+        });
+        if !raw {
+            reply.stdout.clear();
+        }
+    }
+    reply
 }
 
 pub fn simple_value(value: &str) -> bool {

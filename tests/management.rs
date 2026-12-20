@@ -111,6 +111,7 @@ fn key_add_dedup_rollback_through_fake_ssh() {
     home.write(AUTH, initial);
     let add = home.ok(ADD);
     let id = checked_id(&add["data"]["backup"]);
+    assert_eq!(add["data"]["changed"], true);
     let args = home.read("keygen-args");
     let snapshot = args.strip_prefix("-l\n-f\n").unwrap().trim_end();
     assert_ne!(Path::new(snapshot), home.path("key.pub"));
@@ -118,13 +119,16 @@ fn key_add_dedup_rollback_through_fake_ssh() {
     assert_eq!(home.read("keygen-input"), "ssh-ed25519 YWJj\n");
     let installed = format!("{initial}\nssh-ed25519 YWJj\n");
     assert_eq!(home.read(AUTH), installed);
-    home.ok(&["key", "add", "--public-key", "key.pub", "host"]);
+    let duplicate = home.ok(&["key", "add", "--public-key", "key.pub", "host"]);
+    assert_eq!(duplicate["data"]["changed"], false);
     assert_eq!(home.read(AUTH), installed);
-    home.ok(&["key", "rollback", "host", "--backup", id]);
+    let rolled = home.ok(&["key", "rollback", "host", "--backup", id]);
+    assert_eq!(rolled["data"]["restored"], true);
     assert_eq!(home.read(AUTH), initial);
     let restricted = "command=\"echo hello world\",no-pty ssh-ed25519 YWJj old comment\n";
     home.write(AUTH, restricted);
-    home.ok(ADD);
+    let kept = home.ok(ADD);
+    assert_eq!(kept["data"]["changed"], false);
     assert_eq!(home.read(AUTH), restricted);
 }
 
@@ -148,6 +152,8 @@ exec /bin/cp "$@""#,
     let id = checked_id(&add["data"]["backup"]);
     fs::remove_file(home.path("bin/cp")).unwrap();
     let rollback = home.fail(&["key", "rollback", "host", "--backup", id]);
+    assert_eq!(rollback["status"], "failed");
+    assert_eq!(rollback["error"]["code"], "BACKUP_NOT_FOUND");
     assert!(
         rollback["stderr"]
             .as_str()
@@ -171,12 +177,14 @@ fn key_remote_symlinks_lock_and_validation() {
     let home = Home::keys();
     home.write("valuable", "keep");
     symlink(home.path("valuable"), home.path(AUTH)).unwrap();
-    home.fail(ADD);
+    let sym = home.fail(ADD);
+    assert_eq!(sym["error"]["code"], "UNSAFE_STORAGE");
     assert_eq!(home.read("valuable"), "keep");
     fs::remove_file(home.path(AUTH)).unwrap();
     let lock = home.path(".ssh/.vpsctl-key-lock");
     fs::create_dir(&lock).unwrap();
-    home.fail(ADD);
+    let locked = home.fail(ADD);
+    assert_eq!(locked["error"]["code"], "LOCKED");
     fs::remove_dir(lock).unwrap();
     let unsafe_id = home.fail(&["key", "rollback", "host", "--backup", "../../valuable"]);
     assert_eq!(unsafe_id["error"]["code"], "INVALID_ARGUMENT");
@@ -270,6 +278,43 @@ exit 99"#,
 }
 
 #[test]
+fn key_verify_classifies_auth_and_host_key_errors() {
+    let home = Home::new();
+    home.write(".ssh/config", "Host host\n HostName 192.0.2.1\n");
+    home.write("selected", "fake private key");
+    for (msg, expected) in [
+        ("Permission denied (publickey).", "AUTH_FAILED"),
+        ("Host key verification failed.", "HOST_KEY_REJECTED"),
+        ("Connection refused", "CONNECT_FAILED"),
+    ] {
+        home.binary(
+            "ssh",
+            &format!(
+                r#"diag=''
+prev=''
+for arg do
+ if [ "$arg" = -G ]; then printf 'host host\nhostname 192.0.2.1\n'; exit 0; fi
+ if [ "$prev" = -E ]; then diag=$arg; fi
+ prev=$arg
+done
+echo '{msg}' >> "$diag"
+exit 255"#
+            ),
+        );
+        let reply = home.fail(&[
+            "--ssh-config",
+            ".ssh/config",
+            "key",
+            "verify",
+            "host",
+            "--identity",
+            "selected",
+        ]);
+        assert_eq!(reply["error"]["code"], expected, "{reply}");
+    }
+}
+
+#[test]
 fn key_uncertain_write_keeps_recovery_id() {
     let home = Home::keys();
     home.binary("ssh", "exit 255");
@@ -300,7 +345,17 @@ fn tunnel_absent_default_config_with_offline_parser() {
  if [ "$arg" = '-O' ]; then exit 0; fi
 done
 printf '%s\n' "$@" > "$HOME/tunnel-master-args"
-if [ -x /usr/bin/ssh ]; then exec /usr/bin/ssh -G -F /dev/null "$@"; fi"#,
+if [ -x /usr/bin/ssh ]; then
+  # strip -E <log> when probing offline with ssh -G
+  args=''
+  skip=0
+  for arg do
+    if [ "$skip" = 1 ]; then skip=0; continue; fi
+    if [ "$arg" = -E ]; then skip=1; continue; fi
+    args="$args $arg"
+  done
+  exec /usr/bin/ssh -G -F /dev/null $args
+fi"#,
     );
     let reply = home.ok(&[
         "tunnel",
@@ -383,24 +438,146 @@ fn tunnel_known_sockets_and_loopback_only() {
 }
 
 #[test]
-fn tunnel_keeps_state_on_failed_forward_and_stop() {
+fn tunnel_cleans_up_orphaned_master_on_failed_forward() {
     let home = Home::new();
     home.binary(
         "ssh",
-        r#"if [ "$1" = -M ]; then exit 0; fi
-exit 1"#,
+        r#"op=''
+prev=''
+for arg do
+ if [ "$prev" = -O ]; then op=$arg; fi
+ prev=$arg
+done
+printf '%s\n' "${op:-master}" >> "$HOME/ops"
+if [ "$op" = forward ]; then
+ echo 'Port forwarding failed' >&2
+ exit 255
+fi
+exit 0"#,
     );
     let failure = home.fail(START);
+    assert_eq!(
+        failure["error"]["code"], "TUNNEL_FORWARD_FAILED",
+        "{failure}"
+    );
+    assert!(failure["exit_code"].is_null(), "{failure}");
+    assert_eq!(failure["data"]["cleaned_up"], true, "{failure}");
+    assert_eq!(failure["next"]["action"], "inspect_failure", "{failure}");
+    assert_eq!(home.read("ops"), "master\nforward\nexit\n");
+    let list = home.ok(&["tunnel", "list"]);
+    assert_eq!(list["data"]["tunnels"], json!([]));
+}
+
+#[test]
+fn tunnel_start_classifies_ssh_auth_failure_and_cleans_state() {
+    let home = Home::new();
+    home.binary(
+        "ssh",
+        r#"diag=''
+prev=''
+for arg do
+ if [ "$prev" = -E ]; then diag=$arg; fi
+ prev=$arg
+done
+echo 'Permission denied (publickey).' >> "$diag"
+exit 255"#,
+    );
+    let reply = home.fail(START);
+    assert_eq!(reply["error"]["code"], "AUTH_FAILED", "{reply}");
+    assert_eq!(reply["data"]["cleaned_up"], true, "{reply}");
+    assert_eq!(home.ok(&["tunnel", "list"])["data"]["tunnels"], json!([]));
+}
+
+#[test]
+fn tunnel_keeps_state_when_cleanup_or_stop_fails_and_reports_inactive_status() {
+    let home = Home::new();
+    home.binary(
+        "ssh",
+        r#"op=''
+prev=''
+for arg do
+ if [ "$prev" = -O ]; then op=$arg; fi
+ prev=$arg
+done
+if [ -z "$op" ]; then exit 0; fi
+if [ "$op" = check ]; then
+ echo 'Control socket connect: No such file or directory' >&2
+ exit 255
+fi
+exit 1"#,
+    );
+    let failure = home.fail(&[&["--timeout", "12s"][..], START].concat());
     let id = checked_id(&failure["data"]["id"]);
+    assert_eq!(
+        failure["error"]["code"], "TUNNEL_FORWARD_FAILED",
+        "{failure}"
+    );
+    assert_eq!(failure["data"]["cleaned_up"], false, "{failure}");
     assert_eq!(failure["next"]["action"], "check_tunnel");
     assert_eq!(
         failure["next"]["argv"],
-        json!(["tunnel", "status", "host", "--id", id])
+        json!(["--timeout=12s", "tunnel", "status", "host", "--id", id])
     );
-    let stop = home.fail(&["tunnel", "stop", "host", "--id", id]);
-    assert_eq!(stop["data"], failure["data"]);
+    let status = home.ok(&["tunnel", "status", "host", "--id", id]);
+    assert_eq!(status["data"]["active"], false, "{status}");
+    let stop = home.fail(&["--timeout", "12s", "tunnel", "stop", "host", "--id", id]);
+    assert_eq!(stop["error"]["code"], "TUNNEL_STOP_FAILED", "{stop}");
+    assert_eq!(stop["data"]["id"], id);
+    assert_eq!(
+        stop["next"]["argv"],
+        json!(["--timeout=12s", "tunnel", "status", "host", "--id", id])
+    );
     let list = home.ok(&["tunnel", "list"]);
-    assert_eq!(list["data"]["tunnels"], json!([failure["data"]]));
+    assert_eq!(list["data"]["tunnels"][0]["id"], id);
+}
+
+#[test]
+fn tunnel_long_home_uses_short_runtime_socket_and_parses_active_pid() {
+    let outer = tempfile::tempdir_in(fs::canonicalize("/tmp").unwrap()).unwrap();
+    let long_home = outer
+        .path()
+        .join("a-very-long-home-directory-exceeding-fifty-characters-easily");
+    fs::create_dir_all(long_home.join(".ssh")).unwrap();
+    fs::create_dir_all(long_home.join("bin")).unwrap();
+    let ssh = long_home.join("bin/ssh");
+    fs::write(
+        &ssh,
+        r#"#!/bin/sh
+op=''
+prev=''
+for arg do
+ if [ "$prev" = -O ]; then op=$arg; fi
+ prev=$arg
+done
+if [ "$op" = check ]; then
+ echo 'Master running (pid=4242)' >&2
+fi
+exit 0
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
+    let run = |args: &[&str]| -> Value {
+        let output = Command::new(env!("CARGO_BIN_EXE_vpsctl"))
+            .current_dir(&long_home)
+            .env_clear()
+            .env("HOME", &long_home)
+            .env("TMPDIR", outer.path())
+            .env("PATH", format!("{}/bin:/usr/bin:/bin", long_home.display()))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let started = run(START);
+    let id = checked_id(&started["data"]["id"]);
+    let sock = started["data"]["socket"].as_str().unwrap();
+    assert!(!sock.is_empty() && sock.len() <= 100, "{started}");
+    let status = run(&["tunnel", "status", "host", "--id", id]);
+    assert_eq!(status["data"]["active"], true, "{status}");
+    assert_eq!(status["data"]["pid"], 4242, "{status}");
+    run(&["tunnel", "stop", "host", "--id", id]);
 }
 
 #[test]

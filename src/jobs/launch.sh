@@ -2,7 +2,7 @@ for tool in nohup setsid base64; do
     command -v "$tool" >/dev/null 2>&1 || die 47 "missing $tool"
 done
 [ -r /proc/sys/kernel/random/boot_id ] || die 47 'Linux procfs is required'
-mkdir "$dir" || die 46 'job ID already exists; refusing duplicate launch'
+mkdir "$dir" || die 49 'job ID already exists; refusing duplicate launch'
 cd "$dir" || die 46 'cannot enter job directory'
 printf '%s' {script} | base64 -d > script || die 46 'cannot store job input'
 printf '%s' {worker} | base64 -d > worker || die 46 'cannot store job input'

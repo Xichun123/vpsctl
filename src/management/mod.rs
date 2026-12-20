@@ -1,8 +1,8 @@
 mod tunnel;
 
-pub use tunnel::tunnel;
+pub use tunnel::{preflight_tunnel, tunnel};
 
-use crate::{App, Args, Reply, hosts, quote, token};
+use crate::{App, Args, Reply, Status, hosts, quote, token};
 use base64::{Engine, alphabet, engine::general_purpose};
 use serde_json::json;
 use std::fs;
@@ -110,7 +110,38 @@ fn change(app: &App, host: &str, backup: &str, key: Option<(&str, &str)>) -> Rep
         include_str!("key.sh")
     );
     let mut reply = app.script(host, &script);
-    if key.is_some() || reply.ok() {
+    if let (Status::Completed, Some(exit @ 1..)) = (&reply.status, reply.exit_code) {
+        let code = match exit {
+            41 => "UNSAFE_STORAGE",
+            42 => "LOCKED",
+            43 => "BACKUP_NOT_FOUND",
+            44 => "ALREADY_EXISTS",
+            _ => "KEY_ERROR",
+        };
+        let detail = reply.stderr.trim();
+        let message = if detail.is_empty() {
+            format!("remote key {action} failed")
+        } else {
+            detail.to_owned()
+        };
+        reply.set_error(Status::Failed, code, message);
+        reply.exit_code = None;
+    }
+    let preconnect_failure = reply.error.as_ref().is_some_and(|err| {
+        matches!(
+            err.code,
+            "HOST_KEY_REJECTED" | "AUTH_FAILED" | "CONNECT_FAILED"
+        )
+    });
+    if reply.ok() {
+        let mut data = json!({"host": host, "backup": backup, "action": action});
+        if key.is_some() {
+            data["changed"] = json!(reply.stdout.trim() == "added");
+        } else {
+            data["restored"] = json!(true);
+        }
+        reply.data = data;
+    } else if key.is_some() && !preconnect_failure {
         reply.data = json!({"host": host, "backup": backup, "action": action});
     }
     reply
@@ -126,7 +157,7 @@ fn verify(app: &App, host: &str, identity: &str) -> Reply {
         Ok(_) => return Reply::failure("KEY_ERROR", "identity must be a regular file"),
         Err(error) => return Reply::failure("KEY_ERROR", error),
     }
-    let resolved = hosts::resolved(app, host);
+    let resolved = hosts::resolved(app, host, true);
     if !resolved.ok() {
         return resolved;
     }
@@ -171,10 +202,17 @@ fn verify(app: &App, host: &str, identity: &str) -> Reply {
     }
     options.extend(isolated.ssh_options());
     options.extend([host.to_owned(), "true".to_owned()]);
-    let mut reply = app.local("ssh", &options);
+    let mut reply = app.ssh_direct(&options);
     if reply.ok() {
         reply.data =
             json!({"host": host, "identity": path, "verified": "fresh public-key authentication"});
+    } else if reply.error.is_none() {
+        reply.set_error(
+            Status::Failed,
+            "KEY_VERIFY_FAILED",
+            "isolated key verification failed",
+        );
+        reply.exit_code = None;
     }
     reply
 }

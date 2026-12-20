@@ -17,12 +17,38 @@ pub(super) fn absolute(path: &Path) -> io::Result<PathBuf> {
     Ok(result)
 }
 
+fn is_system_symlink(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        matches!(path.to_str(), Some("/tmp" | "/var" | "/etc"))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        matches!(
+            path.to_str(),
+            Some("/var/run" | "/var/lock" | "/bin" | "/sbin" | "/lib" | "/lib64")
+        )
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 pub fn safe_dir(dir: &Path) -> io::Result<()> {
     let mut current = PathBuf::new();
     for component in absolute(dir)?.components() {
         current.push(component);
         match fs::symlink_metadata(&current) {
             Ok(info) if info.is_dir() => continue,
+            Ok(info)
+                if info.file_type().is_symlink()
+                    && is_system_symlink(&current)
+                    && fs::metadata(&current).is_ok_and(|target| target.is_dir()) =>
+            {
+                continue;
+            }
             Ok(_) => {
                 return Err(io::Error::other(format!(
                     "unsafe directory {}",

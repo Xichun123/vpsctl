@@ -8,6 +8,7 @@ use tempfile::TempDir;
 
 const ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const START: &[&str] = &["exec", "local", "--detach", "exit 0"];
+const LIST: &[&str] = &["job", "list", "local"];
 const STATUS: &[&str] = &["job", "status", "local", ID];
 const OUTPUT: &[&str] = &["job", "output", "local", ID];
 const SIMULATE: &str = r#"size=$(wc -c)
@@ -121,7 +122,12 @@ fn assert_read_more(reply: &Value, cursor: &str, limit: &str) {
 fn shell_syntax() {
     let home = Home::new("exec /bin/sh -n");
     let script = "printf '%s' \"quotes ' $()\"\n";
-    for args in [&["exec", "local", "--detach", script][..], STATUS, OUTPUT] {
+    for args in [
+        &["exec", "local", "--detach", script][..],
+        LIST,
+        STATUS,
+        OUTPUT,
+    ] {
         let reply = home.run(args);
         assert_eq!(reply["stderr"], "", "{reply}");
         assert_eq!(reply["error"]["code"], "OUTCOME_UNKNOWN", "{reply}");
@@ -143,53 +149,118 @@ fn shell_syntax() {
 #[test]
 fn response_parsing() {
     let home = Home::new(SIMULATE);
-    for (text, state, code) in [
-        ("completed 23\n", "completed", Some(23)),
-        ("completed 255\n", "completed", Some(255)),
-        ("running\n", "running", None),
-        ("unknown\n", "unknown", None),
+    for (text, top_status, cli_exit, state, job_exit) in [
+        ("completed 0\n", "completed", Some(0), "completed", Some(0)),
+        ("completed 23\n", "completed", Some(0), "failed", Some(23)),
+        ("completed 255\n", "completed", Some(0), "failed", Some(255)),
+        ("running\n", "completed", Some(0), "running", None),
+        ("unknown\n", "unknown", None, "unknown", None),
     ] {
         let reply = home.respond(STATUS, text);
         assert_eq!(job_id(&reply), ID);
-        assert_eq!(reply["status"], state, "{reply}");
-        assert_eq!(reply["data"]["state"], state);
-        assert_eq!(reply["exit_code"], json!(code));
+        assert_eq!(reply["status"], top_status, "{reply}");
+        assert_eq!(reply["exit_code"], json!(cli_exit), "{reply}");
+        assert_eq!(reply["data"]["state"], state, "{reply}");
+        assert_eq!(reply["data"]["job_exit_code"], json!(job_exit), "{reply}");
         assert_eq!(reply["stdout"], "");
         assert_eq!(reply["truncated"], false);
-        if state != "completed" {
-            assert_check_job(&reply, 3);
-        }
-        if state == "unknown" {
-            assert_eq!(reply["error"]["code"], "OUTCOME_UNKNOWN");
-        } else {
-            assert!(reply["error"].is_null());
+        match state {
+            "completed" => {
+                assert!(reply["error"].is_null());
+                assert!(reply["next"].is_null());
+            }
+            "failed" => {
+                assert!(reply["error"].is_null());
+                assert_eq!(reply["next"]["action"], "inspect_failure");
+                assert_eq!(
+                    reply["next"]["argv"],
+                    json!([
+                        "--timeout=5s",
+                        "--max-output=3",
+                        "job",
+                        "output",
+                        "local",
+                        ID,
+                        "--cursor",
+                        "0"
+                    ])
+                );
+            }
+            "running" => {
+                assert!(reply["error"].is_null());
+                assert_check_job(&reply, 3);
+            }
+            "unknown" => {
+                assert_eq!(reply["error"]["code"], "OUTCOME_UNKNOWN");
+                assert_eq!(reply["next"]["action"], "reconcile");
+            }
+            _ => unreachable!(),
         }
     }
-    for (text, stdout, encoded, size, next, truncated) in [
-        ("8 3\nYWJj\n", "abc", "YWJj", 8, 3, true),
-        ("3 3\nYW\r\nJj\n", "abc", "YWJj", 3, 3, false),
-        ("3 3\n//8A\n", "\u{fffd}\0", "//8A", 3, 3, false),
-        ("0 0\n", "", "", 0, 0, false),
+    for (text, stdout, encoded, size, next, has_more, binary) in [
+        ("8 3\nYWJj\n", "abc", None, 8, 3, true, false),
+        ("3 3\nYW\r\nJj\n", "abc", None, 3, 3, false, false),
+        ("3 3\n//8A\n", "\u{fffd}\0", Some("//8A"), 3, 3, false, true),
+        ("0 0\n", "", None, 0, 0, false, false),
     ] {
         let reply = home.respond(OUTPUT, text);
         assert_eq!(reply["status"], "completed", "{reply}");
         assert_eq!(reply["exit_code"], 0);
         assert!(reply["error"].is_null());
         assert_eq!(reply["stdout"], stdout);
-        assert_eq!(reply["truncated"], truncated);
-        if truncated {
+        assert_eq!(reply["truncated"], false);
+        if has_more {
             assert_read_more(&reply, "3", "65536");
         } else {
             assert!(reply["next"].is_null());
         }
-        assert_eq!(
-            reply["data"],
-            json!({
-                "host": "local", "job_id": ID, "cursor": 0, "next_cursor": next,
-                "size": size, "output_base64": encoded,
-            })
-        );
+        let mut expected = json!({
+            "host": "local",
+            "job_id": ID,
+            "cursor": 0,
+            "next_cursor": next,
+            "size": size,
+            "has_more": has_more,
+        });
+        if let Some(b64) = encoded {
+            expected["output_base64"] = json!(b64);
+        }
+        if binary {
+            expected["binary"] = json!(true);
+        }
+        assert_eq!(reply["data"], expected, "{reply}");
     }
+    let raw = home.respond(&["job", "output", "local", ID, "--raw"], "8 3\nYWJj\n");
+    assert_eq!(raw["data"]["output_base64"], "YWJj");
+    assert_eq!(raw["data"]["has_more"], true);
+    assert_eq!(raw["truncated"], false);
+    assert_eq!(
+        raw["next"]["argv"].as_array().unwrap().last(),
+        Some(&json!("--raw"))
+    );
+}
+
+#[test]
+fn job_list_parses_and_sorts_newest_first() {
+    let home = Home::new(SIMULATE);
+    let b_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let c_id = "cccccccccccccccccccccccccccccccc";
+    let payload =
+        format!("{ID} completed 0 12 100\n{b_id} failed 23 45 300\n{c_id} running - 9 200\n");
+    let reply = home.respond(&["job", "list", "local", "--limit", "2"], &payload);
+    assert_eq!(reply["status"], "completed", "{reply}");
+    assert_eq!(reply["exit_code"], 0);
+    assert_eq!(reply["data"]["total"], 3);
+    assert_eq!(reply["data"]["has_more"], true);
+    assert_eq!(
+        reply["data"]["jobs"],
+        json!([
+            {"job_id": b_id, "state": "failed", "job_exit_code": 23, "log_bytes": 45, "updated_at": 300},
+            {"job_id": c_id, "state": "running", "job_exit_code": null, "log_bytes": 9, "updated_at": 200},
+        ])
+    );
+    let bad = home.respond(LIST, "not-an-id running - 0 100\n");
+    assert_eq!(bad["error"]["code"], "JOB_PROTOCOL_ERROR", "{bad}");
 }
 
 #[test]
@@ -255,13 +326,20 @@ fn launch_acknowledgement_and_remote_errors() {
     assert_check_job(&unconfirmed, 3);
     assert_eq!(unconfirmed["status"], "unknown");
     assert_eq!(unconfirmed["error"]["code"], "OUTCOME_UNKNOWN");
+    let preset = home.respond(
+        &["exec", "local", "--detach", "--job-id", ID, "exit 0"],
+        "started\n",
+    );
+    assert_eq!(job_id(&preset), ID);
+    assert_eq!(preset["status"], "running");
     for (exit, code) in [
         (44, "JOB_NOT_FOUND"),
         (45, "INVALID_CURSOR"),
         (46, "UNSAFE_STORAGE"),
         (47, "DEPENDENCY_MISSING"),
         (48, "OUTCOME_UNKNOWN"),
-        (49, "JOB_ERROR"),
+        (49, "JOB_ALREADY_EXISTS"),
+        (50, "JOB_ERROR"),
     ] {
         fs::write(
             home.0.path().join("response"),
@@ -278,6 +356,9 @@ fn launch_acknowledgement_and_remote_errors() {
             assert_eq!(reply["status"], "failed");
             assert_eq!(reply["exit_code"], exit);
             assert_eq!(reply["error"]["message"], "reason");
+            if exit == 49 {
+                assert_check_job(&reply, 1024);
+            }
         }
     }
 }
@@ -345,23 +426,33 @@ exit 23
             std::thread::sleep(Duration::from_millis(20));
         }
         let status = home.run(&["job", "status", "local", id]);
-        assert_eq!(status["status"], "running", "{status}");
-        assert!(status["exit_code"].is_null());
+        assert_eq!(status["status"], "completed", "{status}");
+        assert_eq!(status["exit_code"], 0, "{status}");
+        assert_eq!(status["data"]["state"], "running", "{status}");
+        assert!(status["data"]["job_exit_code"].is_null());
+        let listed = home.run(&["job", "list", "local"]);
+        assert_eq!(listed["data"]["jobs"][0]["job_id"], id, "{listed}");
+        assert_eq!(listed["data"]["jobs"][0]["state"], "running", "{listed}");
         let first = home.run(&["job", "output", "local", id, "--limit", "3"]);
         assert!(first["error"].is_null(), "{first}");
         assert_eq!(first["stdout"], "abc");
-        assert_eq!(first["truncated"], true);
+        assert_eq!(first["truncated"], false);
+        assert_eq!(first["data"]["has_more"], true);
+        assert!(first["data"].get("output_base64").is_none());
         assert_eq!(first["data"]["next_cursor"], 3);
         let second = home.run(&["job", "output", "--cursor=3", "--limit=8", "local", id]);
         assert!(second["error"].is_null(), "{second}");
         assert_eq!(second["truncated"], false);
+        assert_eq!(second["data"]["has_more"], false);
         assert_eq!(second["stdout"], "def\u{fffd}\0");
         assert_eq!(second["data"]["output_base64"], "ZGVm/wA=");
+        assert_eq!(second["data"]["binary"], true);
         assert_eq!(second["data"]["next_cursor"], 8);
         let empty = home.run(&["job", "output", "local", id, "--cursor", "8"]);
         assert!(empty["error"].is_null(), "{empty}");
         assert_eq!(empty["stdout"], "");
         assert_eq!(empty["truncated"], false);
+        assert_eq!(empty["data"]["has_more"], false);
         assert_eq!(empty["data"]["next_cursor"], 8);
         let past = home.run(&["job", "output", "local", id, "--cursor", "9"]);
         assert_eq!(past["error"]["code"], "INVALID_CURSOR", "{past}");
@@ -370,8 +461,10 @@ exit 23
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             let status = home.run(&["job", "status", "local", id]);
-            if status["status"] == "completed" {
-                assert_eq!(status["exit_code"], 23, "{status}");
+            if status["data"]["state"] == "failed" {
+                assert_eq!(status["status"], "completed", "{status}");
+                assert_eq!(status["exit_code"], 0, "{status}");
+                assert_eq!(status["data"]["job_exit_code"], 23, "{status}");
                 assert!(status["error"].is_null());
                 break;
             }
